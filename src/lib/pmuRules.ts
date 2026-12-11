@@ -1,0 +1,1015 @@
+import type { BetFormat, RunnerPrediction } from '../types/turf.ts';
+
+export interface PmuRuleSpec {
+  format: BetFormat;
+  label: string;
+  shortHint: string;
+  tooltip: string;
+  eligibilityLabel: string;
+  takeoutRate: number;
+  minRunners: number;
+  maxRunners?: number;
+  requiresEventRace?: boolean;
+  minCount: number;
+  maxCount: number;
+  selectionSize: number; // Default unit tuple size (1, 2, 3, 4, or 5)
+  baseStakeEuro: number;
+  minStakeEur: number;
+  stakeStepEur: number;
+  maxStakeEur: number;
+  ordered: boolean;
+  orderSensitivePayout: boolean;
+  flexiAllowed: boolean;
+  varianceFactor: number;
+  maxBankrollPct: number;
+  ruleSummary: string;
+}
+
+export const PMU_RULES: Record<BetFormat, PmuRuleSpec> = {
+  SIMPLE_GAGNANT: {
+    format: 'SIMPLE_GAGNANT',
+    label: 'Simple Gagnant',
+    shortHint: '1 cheval (1er) · Base 2 €',
+    tooltip: 'Trouver le cheval qui termine 1er de la course. Mise de base PMU : 2 € (disponible dès 2 partants).',
+    eligibilityLabel: '≥ 2 partants',
+    takeoutRate: 0.155,
+    minRunners: 2,
+    minCount: 1,
+    maxCount: 1,
+    selectionSize: 1,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: false,
+    orderSensitivePayout: false,
+    flexiAllowed: false,
+    varianceFactor: 0.78,
+    maxBankrollPct: 0.025,
+    ruleSummary: '1 cheval · 1er à l’arrivée · Min. 2 partants · Base 2 €',
+  },
+  SIMPLE_PLACE: {
+    format: 'SIMPLE_PLACE',
+    label: 'Simple Placé',
+    shortHint: '1 cheval (Top 2 ou 3) · Base 2 €',
+    tooltip:
+      'Trouver un cheval parmi les 3 premiers dès 8 partants, ou uniquement parmi les 2 premiers pour les courses de 4 à 7 partants. Mise de base : 2 €.',
+    eligibilityLabel: '≥ 4 partants (Top 2 si ≤7)',
+    takeoutRate: 0.165,
+    minRunners: 4,
+    minCount: 1,
+    maxCount: 1,
+    selectionSize: 1,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: false,
+    orderSensitivePayout: false,
+    flexiAllowed: false,
+    varianceFactor: 1.0,
+    maxBankrollPct: 0.035,
+    ruleSummary: '1 cheval · Top 2 (4–7 part.) ou Top 3 (8+ part.) · Min. 4 partants · Base 2 €',
+  },
+  COUPLE_GAGNANT: {
+    format: 'COUPLE_GAGNANT',
+    label: 'Couplé Gagnant',
+    shortHint: '2 à 4 ch. (Top 2) · Base 2 €',
+    tooltip:
+      'Trouver les 2 premiers chevaux quel que soit l’ordre (courses de 8 partants et plus). En combiné (3-4 ch.), la mise couvre C(n,2) combinaisons. Mise de base : 2 €.',
+    eligibilityLabel: '≥ 8 partants',
+    takeoutRate: 0.24,
+    minRunners: 8,
+    minCount: 2,
+    maxCount: 4,
+    selectionSize: 2,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: false,
+    orderSensitivePayout: false,
+    flexiAllowed: false,
+    varianceFactor: 0.55,
+    maxBankrollPct: 0.015,
+    ruleSummary: '2 à 4 chevaux distincts · 1er et 2e (désordre) · Min. 8 partants · Base 2 €',
+  },
+  COUPLE_PLACE: {
+    format: 'COUPLE_PLACE',
+    label: 'Couplé Placé',
+    shortHint: '2 à 4 ch. (Top 3) · Base 2 €',
+    tooltip:
+      'Trouver 2 des 3 premiers chevaux quel que soit l’ordre (courses de 8 partants et plus). En combiné (3-4 ch.), couvre C(n,2) paires. Mise de base : 2 €.',
+    eligibilityLabel: '≥ 8 partants',
+    takeoutRate: 0.24,
+    minRunners: 8,
+    minCount: 2,
+    maxCount: 4,
+    selectionSize: 2,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: false,
+    orderSensitivePayout: false,
+    flexiAllowed: false,
+    varianceFactor: 0.72,
+    maxBankrollPct: 0.02,
+    ruleSummary: '2 à 4 chevaux distincts · Dans les 3 premiers · Min. 8 partants · Base 2 €',
+  },
+  COUPLE_ORDRE: {
+    format: 'COUPLE_ORDRE',
+    label: 'Couplé Ordre',
+    shortHint: '2 ch. (1er → 2e) · Base 2 €',
+    tooltip:
+      'Trouver les 2 premiers dans l’ordre exact d’arrivée (1er puis 2e). Proposé uniquement sur les courses de 4 à 7 partants à la place du Couplé Gagnant/Placé. Mise de base : 2 €.',
+    eligibilityLabel: '4 à 7 partants',
+    takeoutRate: 0.24,
+    minRunners: 4,
+    maxRunners: 7,
+    minCount: 2,
+    maxCount: 2,
+    selectionSize: 2,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: true,
+    orderSensitivePayout: true,
+    flexiAllowed: false,
+    varianceFactor: 0.45,
+    maxBankrollPct: 0.012,
+    ruleSummary: '2 chevaux distincts dans l’ordre exact (1er → 2e) · 4 à 7 partants · Base 2 €',
+  },
+  DEUX_SUR_QUATRE: {
+    format: 'DEUX_SUR_QUATRE',
+    label: '2 sur 4',
+    shortHint: '2 à 4 ch. (Top 4) · Base 3 €',
+    tooltip:
+      'Trouver 2 chevaux parmi les 4 premiers de l’arrivée sans ordre (courses d’au moins 10 partants). En combiné, plusieurs paires peuvent cumuler leurs gains. Mise de base : 3 €.',
+    eligibilityLabel: '≥ 10 partants',
+    takeoutRate: 0.27,
+    minRunners: 10,
+    minCount: 2,
+    maxCount: 4,
+    selectionSize: 2,
+    baseStakeEuro: 3,
+    minStakeEur: 3,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: false,
+    orderSensitivePayout: false,
+    flexiAllowed: true,
+    varianceFactor: 0.65,
+    maxBankrollPct: 0.018,
+    ruleSummary: '2 à 4 chevaux distincts · Dans les 4 premiers · Min. 10 partants · Base 3 €',
+  },
+  TRIO: {
+    format: 'TRIO',
+    label: 'Trio',
+    shortHint: '3 à 5 ch. (Top 3) · Base 2 €',
+    tooltip:
+      'Trouver les 3 premiers chevaux de la course sans ordre (courses de 8 partants et plus). En combiné (4-5 ch.), couvre C(n,3) tickets. Mise de base : 2 €.',
+    eligibilityLabel: '≥ 8 partants',
+    takeoutRate: 0.28,
+    minRunners: 8,
+    minCount: 3,
+    maxCount: 5,
+    selectionSize: 3,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: false,
+    orderSensitivePayout: false,
+    flexiAllowed: false,
+    varianceFactor: 0.35,
+    maxBankrollPct: 0.009,
+    ruleSummary: '3 à 5 chevaux distincts · Top 3 (désordre) · Min. 8 partants · Base 2 €',
+  },
+  TRIO_ORDRE: {
+    format: 'TRIO_ORDRE',
+    label: 'Trio Ordre',
+    shortHint: '3 ch. (1er → 3e) · Base 2 €',
+    tooltip:
+      'Trouver les 3 premiers dans l’ordre exact (1er, 2e puis 3e). Proposé uniquement sur les courses de 4 à 7 partants à la place du Trio désordre. Mise de base : 2 €.',
+    eligibilityLabel: '4 à 7 partants',
+    takeoutRate: 0.28,
+    minRunners: 4,
+    maxRunners: 7,
+    minCount: 3,
+    maxCount: 3,
+    selectionSize: 3,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: true,
+    orderSensitivePayout: true,
+    flexiAllowed: false,
+    varianceFactor: 0.28,
+    maxBankrollPct: 0.007,
+    ruleSummary: '3 chevaux distincts dans l’ordre exact (1er → 2e → 3e) · 4 à 7 partants · Base 2 €',
+  },
+  TIERCE: {
+    format: 'TIERCE',
+    label: 'Tiercé',
+    shortHint: '3 à 5 ch. (Ordre/Désordre) · Base 1 €',
+    tooltip:
+      'Course événement uniquement (≥ 14 partants) : rapport Ordre si les 3 premiers sont dans l’ordre exact, ou rapport Désordre sinon. Mise de base : 1 €.',
+    eligibilityLabel: 'Course Événement (≥ 14 p.)',
+    takeoutRate: 0.29,
+    minRunners: 14,
+    requiresEventRace: true,
+    minCount: 3,
+    maxCount: 5,
+    selectionSize: 3,
+    baseStakeEuro: 1,
+    minStakeEur: 1,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: true,
+    orderSensitivePayout: true,
+    flexiAllowed: true,
+    varianceFactor: 0.28,
+    maxBankrollPct: 0.007,
+    ruleSummary: '3 à 5 chevaux · Course Événement (≥ 14 part.) · Ordre/Désordre · Base 1 €',
+  },
+  QUARTE_PLUS: {
+    format: 'QUARTE_PLUS',
+    label: 'Quarté+',
+    shortHint: '4 à 6 ch. (Ordre/Dés./Bonus) · Base 1,50 €',
+    tooltip:
+      'Course événement uniquement (≥ 14 partants) : rapport Ordre (1er-4e exact), Désordre (4 premiers), ou Bonus 3 (3 premiers chevaux à l’arrivée). Mise de base : 1,50 €.',
+    eligibilityLabel: 'Course Événement (≥ 14 p.)',
+    takeoutRate: 0.3,
+    minRunners: 14,
+    requiresEventRace: true,
+    minCount: 4,
+    maxCount: 6,
+    selectionSize: 4,
+    baseStakeEuro: 1.5,
+    minStakeEur: 1.5,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: true,
+    orderSensitivePayout: true,
+    flexiAllowed: true,
+    varianceFactor: 0.2,
+    maxBankrollPct: 0.005,
+    ruleSummary: '4 à 6 chevaux · Course Événement (≥ 14 part.) · Ordre/Dés./Bonus 3 · Base 1,50 €',
+  },
+  SUPER4: {
+    format: 'SUPER4',
+    label: 'Super 4',
+    shortHint: '4 ch. (1er → 4e) · Base 1 €',
+    tooltip:
+      'Exclusivement sur les courses de 5 à 9 partants : trouver les 4 premiers dans l’ordre exact d’arrivée. Mise de base : 1 €.',
+    eligibilityLabel: '5 à 9 partants',
+    takeoutRate: 0.29,
+    minRunners: 5,
+    maxRunners: 9,
+    minCount: 4,
+    maxCount: 4,
+    selectionSize: 4,
+    baseStakeEuro: 1,
+    minStakeEur: 1,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: true,
+    orderSensitivePayout: true,
+    flexiAllowed: false,
+    varianceFactor: 0.2,
+    maxBankrollPct: 0.005,
+    ruleSummary: '4 chevaux dans l’ordre exact (1er → 4e) · 5 à 9 partants · Base 1 €',
+  },
+  MULTI: {
+    format: 'MULTI',
+    label: 'Multi / Mini Multi',
+    shortHint: '4 à 7 ch. (4-6 si ≤13 p.) · Base 3 €',
+    tooltip:
+      'Trouver les 4 premiers sans ordre : Mini Multi (4 à 6 ch.) sur les courses de 10 à 13 partants ; Multi (4 à 7 ch.) dès 14 partants. Mise de base : 3 €.',
+    eligibilityLabel: '≥ 10 partants (Mini 10–13 / Multi ≥14)',
+    takeoutRate: 0.28,
+    minRunners: 10,
+    minCount: 4,
+    maxCount: 7,
+    selectionSize: 5,
+    baseStakeEuro: 3,
+    minStakeEur: 3,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: false,
+    orderSensitivePayout: false,
+    flexiAllowed: true,
+    varianceFactor: 0.3,
+    maxBankrollPct: 0.008,
+    ruleSummary: '4–6 ch. (Mini Multi 10–13 p.) ou 4–7 ch. (Multi ≥ 14 p.) · Top 4 inclus · Base 3 €',
+  },
+  PICK5: {
+    format: 'PICK5',
+    label: 'Super Pick5 / Pick 5',
+    shortHint: '5 à 7 ch. (Ordre/Super Dés./Dés.) · Base 2 €',
+    tooltip:
+      'Uniquement sur les courses d’au moins 12 partants : trouver les 5 premiers. Super Pick5 paie 3 rangs : Ordre exact, Super Désordre (3 placés exacts) et Désordre. Mise de base : 2 €.',
+    eligibilityLabel: '≥ 12 partants',
+    takeoutRate: 0.3,
+    minRunners: 12,
+    minCount: 5,
+    maxCount: 7,
+    selectionSize: 5,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: true,
+    orderSensitivePayout: true,
+    flexiAllowed: true,
+    varianceFactor: 0.22,
+    maxBankrollPct: 0.005,
+    ruleSummary: '5 à 7 chevaux · Top 5 · Min. 12 partants · Base 2 €',
+  },
+  QUINTE: {
+    format: 'QUINTE',
+    label: 'Quinté+',
+    shortHint: '5 à 7 ch. (Ordre/Dés./Bonus) · Base 2 €',
+    tooltip:
+      'Course événement quotidienne (≥ 14 partants) : Ordre exact (1er-5e), Désordre (5 premiers), Bonus 4sur5 ou Bonus 3. En combiné (>5 ch.), couvre C(n,5) combinaisons. Mise de base : 2 €.',
+    eligibilityLabel: 'Course Événement (≥ 14 p.)',
+    takeoutRate: 0.315,
+    minRunners: 14,
+    requiresEventRace: true,
+    minCount: 5,
+    maxCount: 7,
+    selectionSize: 5,
+    baseStakeEuro: 2,
+    minStakeEur: 2,
+    stakeStepEur: 0.5,
+    maxStakeEur: 5000,
+    ordered: true,
+    orderSensitivePayout: true,
+    flexiAllowed: true,
+    varianceFactor: 0.16,
+    maxBankrollPct: 0.004,
+    ruleSummary: '5 à 7 chevaux · Course Événement (≥ 14 part.) · Ordre/Dés./Bonus · Base 2 €',
+  },
+};
+
+export const ALL_PMU_FORMATS: BetFormat[] = Object.keys(PMU_RULES) as BetFormat[];
+
+export const ENGINE_PMU_FORMATS: BetFormat[] = [
+  'SIMPLE_GAGNANT',
+  'SIMPLE_PLACE',
+  'COUPLE_GAGNANT',
+  'COUPLE_PLACE',
+  'DEUX_SUR_QUATRE',
+  'TRIO',
+  'MULTI',
+  'PICK5',
+  'QUINTE',
+];
+
+export function getSimplePlaceCount(runnersCount: number): number {
+  if (runnersCount < PMU_RULES.SIMPLE_PLACE.minRunners) return 0;
+  return runnersCount <= 7 ? 2 : 3;
+}
+
+export function getDisplayFormatLabel(format: BetFormat, runnersCount?: number): string {
+  if (format === 'MULTI' && typeof runnersCount === 'number') {
+    return runnersCount >= 10 && runnersCount <= 13 ? 'Mini Multi' : 'Multi';
+  }
+  return PMU_RULES[format]?.label ?? format;
+}
+
+export function getMaxSelectionCount(format: BetFormat, runnersCount: number): number {
+  if (format === 'MULTI') {
+    return runnersCount <= 13 ? 6 : 7;
+  }
+  const rule = PMU_RULES[format];
+  return Math.min(rule.maxCount, Math.max(rule.minCount, runnersCount));
+}
+
+export function isPmuFormatEligible(format: BetFormat, runnersCount: number, isEventRace = false): boolean {
+  const rule = PMU_RULES[format];
+  if (!rule) return false;
+  if (runnersCount < rule.minRunners) return false;
+  if (rule.maxRunners !== undefined && runnersCount > rule.maxRunners) return false;
+  if (rule.requiresEventRace && !isEventRace) return false;
+  return true;
+}
+
+export function getEligiblePmuFormats(runnersCount: number, isEventRace = false): BetFormat[] {
+  return ALL_PMU_FORMATS.filter((fmt) => isPmuFormatEligible(fmt, runnersCount, isEventRace));
+}
+
+function nChooseK(n: number, k: number): number {
+  if (k < 0 || k > n) return 0;
+  if (k === 0 || k === n) return 1;
+  let res = 1;
+  for (let i = 1; i <= k; i++) {
+    res = (res * (n - k + i)) / i;
+  }
+  return Math.round(res);
+}
+
+export function computePmuCombinations(format: BetFormat, selectionCount: number): number {
+  const rule = PMU_RULES[format];
+  if (!rule) return 1;
+  const effCount = Math.max(rule.minCount, selectionCount);
+  if (format === 'MULTI') return 1;
+  if (format === 'SIMPLE_GAGNANT' || format === 'SIMPLE_PLACE') return Math.max(1, effCount);
+  if (format === 'COUPLE_ORDRE' || format === 'TRIO_ORDRE' || format === 'SUPER4') return 1;
+  return effCount < rule.selectionSize ? 1 : Math.max(1, nChooseK(effCount, rule.selectionSize));
+}
+
+export function getMinAllowedStake(format: BetFormat, selectionCount: number): number {
+  const rule = PMU_RULES[format];
+  if (!rule) return 2;
+  const combis = computePmuCombinations(format, selectionCount);
+  const fullTariff = Number((combis * rule.baseStakeEuro).toFixed(2));
+  if (combis <= 1) return rule.baseStakeEuro;
+  if (rule.flexiAllowed) {
+    return Math.max(rule.baseStakeEuro, Number((fullTariff * 0.5).toFixed(2)));
+  }
+  return fullTariff;
+}
+
+export interface PmuValidationResult {
+  valid: boolean;
+  reason: string | null;
+}
+
+export function validatePmuBet(params: {
+  format: BetFormat;
+  runnersCount: number;
+  isEventRace?: boolean;
+  runnerNumbers?: number[];
+  selection: number[];
+  stake: number;
+}): PmuValidationResult {
+  const { format, runnersCount, isEventRace = false, runnerNumbers, selection, stake } = params;
+  const rule = PMU_RULES[format];
+  if (!rule) {
+    return { valid: false, reason: 'Format de pari PMU inconnu.' };
+  }
+
+  const effectiveRunners = runnerNumbers ? Math.min(runnersCount || runnerNumbers.length, runnerNumbers.length) : runnersCount;
+  if (effectiveRunners < rule.minRunners) {
+    return {
+      valid: false,
+      reason: `Règle PMU : le pari ${rule.label} exige au moins ${rule.minRunners} partants réels (${effectiveRunners} partant(s) dans cette course).`,
+    };
+  }
+  if (rule.maxRunners !== undefined && effectiveRunners > rule.maxRunners) {
+    return {
+      valid: false,
+      reason: `Règle PMU : le pari ${rule.label} est réservé aux courses de ${rule.minRunners} à ${rule.maxRunners} partants (${effectiveRunners} partants ici).`,
+    };
+  }
+  if (rule.requiresEventRace && !isEventRace) {
+    return {
+      valid: false,
+      reason: `Règle PMU : le ${rule.label} n’est ouvert que sur la course Événement (Quinté+) du jour.`,
+    };
+  }
+
+  const maxSel = getMaxSelectionCount(format, effectiveRunners);
+  if (!Array.isArray(selection) || selection.length < rule.minCount || selection.length > maxSel) {
+    const countLabel =
+      rule.minCount === maxSel ? `${rule.minCount}` : `${rule.minCount} à ${maxSel}`;
+    return {
+      valid: false,
+      reason: `Règle PMU : le pari ${getDisplayFormatLabel(format, effectiveRunners)} exige ${countLabel} cheval/chevaux.`,
+    };
+  }
+
+  const uniqueNums = new Set(selection);
+  if (uniqueNums.size !== selection.length) {
+    return {
+      valid: false,
+      reason: 'Règle PMU : tous les numéros sélectionnés sur le ticket doivent être distincts.',
+    };
+  }
+
+  if (runnerNumbers && runnerNumbers.length > 0) {
+    const validSet = new Set(runnerNumbers);
+    const invalidNum = selection.find((n) => !validSet.has(n));
+    if (invalidNum !== undefined) {
+      return {
+        valid: false,
+        reason: `Règle PMU : le partant n°${invalidNum} n’est pas engagé dans cette course.`,
+      };
+    }
+  }
+
+  const minStake = getMinAllowedStake(format, selection.length);
+  if (!Number.isFinite(stake) || stake < minStake || stake > rule.maxStakeEur) {
+    const combis = computePmuCombinations(format, selection.length);
+    const detailTxt =
+      combis > 1
+        ? ` (${combis} combinés · min. ${minStake.toFixed(2)} €${rule.flexiAllowed ? ' en Flexi 50%' : ''})`
+        : '';
+    return {
+      valid: false,
+      reason: `Règle PMU : la mise minimale autorisée pour ce ${getDisplayFormatLabel(format, effectiveRunners)} est de ${minStake.toFixed(2)} €${detailTxt}.`,
+    };
+  }
+
+  return { valid: true, reason: null };
+}
+
+export interface PmuSettlementResult {
+  won: boolean;
+  winRank: string | null;
+  payoutReturn: number;
+}
+
+export function settlePmuBet(
+  format: BetFormat,
+  selection: number[],
+  stake: number,
+  oddsAtBet: number,
+  officialOrder: number[],
+  runnersCount: number,
+  isEventRace = false,
+): PmuSettlementResult {
+  const rule = PMU_RULES[format];
+  if (!rule || officialOrder.length === 0) {
+    return { won: false, winRank: null, payoutReturn: 0 };
+  }
+  if (!isPmuFormatEligible(format, runnersCount, isEventRace)) {
+    return { won: false, winRank: null, payoutReturn: 0 };
+  }
+  const maxSel = getMaxSelectionCount(format, runnersCount);
+  if (selection.length < rule.minCount || selection.length > maxSel || new Set(selection).size !== selection.length) {
+    return { won: false, winRank: null, payoutReturn: 0 };
+  }
+
+  const combis = computePmuCombinations(format, selection.length);
+  const unitStake = combis > 0 ? stake / combis : stake;
+
+  const placeCutoff = getSimplePlaceCount(runnersCount);
+  const top1 = officialOrder.slice(0, 1);
+  const top2 = officialOrder.slice(0, 2);
+  const topPlace = officialOrder.slice(0, placeCutoff);
+  const top3 = officialOrder.slice(0, 3);
+  const top4 = officialOrder.slice(0, 4);
+  const top5 = officialOrder.slice(0, 5);
+
+  switch (format) {
+    case 'SIMPLE_GAGNANT': {
+      const won = top1.length >= 1 && top1[0] === selection[0];
+      return { won, winRank: won ? '1er' : null, payoutReturn: won ? Number((stake * oddsAtBet).toFixed(2)) : 0 };
+    }
+    case 'SIMPLE_PLACE': {
+      const won = placeCutoff >= 2 && topPlace.includes(selection[0]);
+      const pos = officialOrder.indexOf(selection[0]) + 1;
+      return {
+        won,
+        winRank: won ? `${pos}e placé` : null,
+        payoutReturn: won ? Number((stake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'COUPLE_GAGNANT': {
+      const won = top2.length >= 2 && top2.every((n) => selection.includes(n));
+      return {
+        won,
+        winRank: won ? 'Gagnant' : null,
+        payoutReturn: won ? Number((unitStake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'COUPLE_PLACE': {
+      const inTop3 = top3.filter((n) => selection.includes(n)).length;
+      const winningPairs = nChooseK(inTop3, 2);
+      const won = top3.length >= 3 && winningPairs > 0;
+      return {
+        won,
+        winRank: won ? (winningPairs > 1 ? `${winningPairs} couples` : 'Placé') : null,
+        payoutReturn: won ? Number((winningPairs * unitStake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'COUPLE_ORDRE': {
+      const won = top2.length >= 2 && selection[0] === top2[0] && selection[1] === top2[1];
+      return {
+        won,
+        winRank: won ? 'Ordre' : null,
+        payoutReturn: won ? Number((stake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'DEUX_SUR_QUATRE': {
+      const inTop4 = top4.filter((n) => selection.includes(n)).length;
+      const winningPairs = nChooseK(inTop4, 2);
+      const won = top4.length >= 4 && winningPairs > 0;
+      return {
+        won,
+        winRank: won ? (winningPairs > 1 ? `${winningPairs}× 2sur4` : '2 sur 4') : null,
+        payoutReturn: won ? Number((winningPairs * unitStake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'TRIO': {
+      const won = top3.length >= 3 && top3.every((n) => selection.includes(n));
+      return {
+        won,
+        winRank: won ? 'Trio' : null,
+        payoutReturn: won ? Number((unitStake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'TRIO_ORDRE': {
+      const won =
+        top3.length >= 3 && selection[0] === top3[0] && selection[1] === top3[1] && selection[2] === top3[2];
+      return {
+        won,
+        winRank: won ? 'Ordre' : null,
+        payoutReturn: won ? Number((stake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'TIERCE': {
+      if (top3.length < 3) return { won: false, winRank: null, payoutReturn: 0 };
+      const all3 = top3.every((n) => selection.includes(n));
+      if (!all3) return { won: false, winRank: null, payoutReturn: 0 };
+      const isExact = selection[0] === top3[0] && selection[1] === top3[1] && selection[2] === top3[2];
+      const payout = isExact ? unitStake * oddsAtBet * 3.5 : unitStake * oddsAtBet;
+      return {
+        won: true,
+        winRank: isExact ? 'Ordre' : 'Désordre',
+        payoutReturn: Number(payout.toFixed(2)),
+      };
+    }
+    case 'QUARTE_PLUS': {
+      if (top4.length < 4) return { won: false, winRank: null, payoutReturn: 0 };
+      const isExact =
+        selection[0] === top4[0] &&
+        selection[1] === top4[1] &&
+        selection[2] === top4[2] &&
+        selection[3] === top4[3];
+      if (isExact) {
+        return { won: true, winRank: 'Ordre', payoutReturn: Number((unitStake * oddsAtBet * 6).toFixed(2)) };
+      }
+      const all4 = top4.every((n) => selection.includes(n));
+      if (all4) {
+        return { won: true, winRank: 'Désordre', payoutReturn: Number((unitStake * oddsAtBet).toFixed(2)) };
+      }
+      const bonus3 = top3.every((n) => selection.includes(n));
+      if (bonus3) {
+        const mult = Math.max(2.5, oddsAtBet * 0.25);
+        return { won: true, winRank: 'Bonus 3', payoutReturn: Number((unitStake * mult).toFixed(2)) };
+      }
+      return { won: false, winRank: null, payoutReturn: 0 };
+    }
+    case 'SUPER4': {
+      const won =
+        top4.length >= 4 &&
+        selection[0] === top4[0] &&
+        selection[1] === top4[1] &&
+        selection[2] === top4[2] &&
+        selection[3] === top4[3];
+      return {
+        won,
+        winRank: won ? 'Ordre' : null,
+        payoutReturn: won ? Number((stake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'MULTI': {
+      const won = top4.length >= 4 && top4.every((n) => selection.includes(n));
+      const prefix = runnersCount <= 13 ? 'Mini Multi' : 'Multi';
+      return {
+        won,
+        winRank: won ? `${prefix} en ${selection.length}` : null,
+        payoutReturn: won ? Number((stake * oddsAtBet).toFixed(2)) : 0,
+      };
+    }
+    case 'PICK5': {
+      if (top5.length < 5) return { won: false, winRank: null, payoutReturn: 0 };
+      const all5 = top5.every((n) => selection.includes(n));
+      if (!all5) return { won: false, winRank: null, payoutReturn: 0 };
+      const exactAll5 = top5.every((n, i) => selection[i] === n);
+      if (exactAll5) {
+        return { won: true, winRank: 'Ordre', payoutReturn: Number((unitStake * oddsAtBet * 4).toFixed(2)) };
+      }
+      const exactPositions = top5.filter((n, i) => selection[i] === n).length;
+      if (exactPositions >= 3) {
+        return { won: true, winRank: 'Super Désordre', payoutReturn: Number((unitStake * oddsAtBet * 1.6).toFixed(2)) };
+      }
+      return { won: true, winRank: 'Désordre', payoutReturn: Number((unitStake * oddsAtBet).toFixed(2)) };
+    }
+    case 'QUINTE': {
+      if (top5.length < 5) return { won: false, winRank: null, payoutReturn: 0 };
+      const exactAll5 = top5.every((n, i) => selection[i] === n);
+      if (exactAll5) {
+        return { won: true, winRank: 'Ordre', payoutReturn: Number((unitStake * oddsAtBet * 12).toFixed(2)) };
+      }
+      const all5 = top5.every((n) => selection.includes(n));
+      if (all5) {
+        return { won: true, winRank: 'Désordre', payoutReturn: Number((unitStake * oddsAtBet).toFixed(2)) };
+      }
+      const inTop5 = top5.filter((n) => selection.includes(n)).length;
+      if (inTop5 >= 4) {
+        const mult = Math.max(3.5, oddsAtBet * 0.25);
+        return { won: true, winRank: 'Bonus 4/5', payoutReturn: Number((unitStake * mult).toFixed(2)) };
+      }
+      const bonus3 = top3.every((n) => selection.includes(n));
+      if (bonus3) {
+        const mult = Math.max(2.2, oddsAtBet * 0.12);
+        return { won: true, winRank: 'Bonus 3', payoutReturn: Number((unitStake * mult).toFixed(2)) };
+      }
+      return { won: false, winRank: null, payoutReturn: 0 };
+    }
+    default:
+      return { won: false, winRank: null, payoutReturn: 0 };
+  }
+}
+
+export function checkPmuTicketHit(
+  format: BetFormat,
+  selection: number[],
+  officialOrder: number[],
+  runnersCount: number,
+  isEventRace = false,
+): boolean {
+  return settlePmuBet(format, selection, 1, 1, officialOrder, runnersCount, isEventRace).won;
+}
+
+export function unorderedTopKProb(
+  indices: number[],
+  winProbs: number[],
+  placeStrengths: number[],
+  topK: number,
+): number {
+  const m = indices.length;
+  if (m === 2 && topK === 2) {
+    const [a, b] = indices;
+    const pAB = winProbs[a] * (placeStrengths[b] / Math.max(1e-5, 1 - placeStrengths[a]));
+    const pBA = winProbs[b] * (placeStrengths[a] / Math.max(1e-5, 1 - placeStrengths[b]));
+    return Math.min(0.85, Math.max(1e-5, pAB + pBA));
+  }
+
+  if (m === 2 && topK === 3) {
+    const [a, b] = indices;
+    const cg = unorderedTopKProb([a, b], winProbs, placeStrengths, 2);
+    const sA = placeStrengths[a];
+    const sB = placeStrengths[b];
+    const pOther = Math.max(0.05, 1 - sA - sB);
+    const extra = (pOther * (sA * sB * 2.15)) / Math.max(0.08, 1 - 0.5 * pOther);
+    return Math.min(0.92, Math.max(cg, cg + extra));
+  }
+
+  if (m === 2 && topK === 4) {
+    const cp = unorderedTopKProb(indices, winProbs, placeStrengths, 3);
+    const [a, b] = indices;
+    const boost = 1 + 0.72 * Math.max(0.1, 1 - placeStrengths[a] - placeStrengths[b]);
+    return Math.min(0.94, Math.max(cp, cp * boost));
+  }
+
+  if (m === 3 && topK === 3) {
+    const perms = [
+      [0, 1, 2],
+      [0, 2, 1],
+      [1, 0, 2],
+      [1, 2, 0],
+      [2, 0, 1],
+      [2, 1, 0],
+    ];
+    let total = 0;
+    for (const [i0, i1, i2] of perms) {
+      const a = indices[i0];
+      const b = indices[i1];
+      const c = indices[i2];
+      const d1 = Math.max(1e-4, 1 - placeStrengths[a]);
+      const d2 = Math.max(1e-4, 1 - placeStrengths[a] - placeStrengths[b]);
+      total += winProbs[a] * (placeStrengths[b] / d1) * (placeStrengths[c] / d2);
+    }
+    return Math.min(0.65, Math.max(1e-5, total));
+  }
+
+  if (m === 4 && topK === 4) {
+    const trioBase = unorderedTopKProb(indices.slice(0, 3), winProbs, placeStrengths, 3);
+    const d = indices[3];
+    const rem = Math.max(0.05, 1 - placeStrengths[indices[0]] - placeStrengths[indices[1]] - placeStrengths[indices[2]]);
+    return Math.min(0.45, Math.max(1e-6, trioBase * Math.min(0.85, (placeStrengths[d] / rem) * 3.2)));
+  }
+
+  if (m === 5 && topK === 4) {
+    let sumProb = 0;
+    for (let omit = 0; omit < 5; omit++) {
+      const sub4 = indices.filter((_, idx) => idx !== omit);
+      sumProb += unorderedTopKProb(sub4, winProbs, placeStrengths, 4);
+    }
+    return Math.min(0.55, Math.max(1e-5, sumProb));
+  }
+
+  if (m === 5 && topK === 5) {
+    const multiBase = unorderedTopKProb(indices.slice(0, 4), winProbs, placeStrengths, 4);
+    const e = indices[4];
+    const sum4 =
+      placeStrengths[indices[0]] +
+      placeStrengths[indices[1]] +
+      placeStrengths[indices[2]] +
+      placeStrengths[indices[3]];
+    const rem = Math.max(0.05, 1 - sum4);
+    return Math.min(0.3, Math.max(1e-6, multiBase * Math.min(0.85, (placeStrengths[e] / rem) * 3.6)));
+  }
+
+  return 1e-4;
+}
+
+export function estimateSelectionMetrics(
+  runners: RunnerPrediction[],
+  format: BetFormat,
+  selectionNums: number[],
+): { modelProb: number; estOdds: number; ev: number } | null {
+  const rule = PMU_RULES[format];
+  if (!rule || selectionNums.length < rule.minCount) return null;
+  const idxs = selectionNums.map((num) => runners.findIndex((r) => r.numPmu === num));
+  if (idxs.some((i) => i < 0)) return null;
+
+  if (format === 'SIMPLE_GAGNANT') {
+    const r = runners[idxs[0]];
+    const modelProb = r.winProb;
+    const estOdds = r.currentOdds;
+    return { modelProb, estOdds, ev: Number((modelProb * estOdds - 1).toFixed(4)) };
+  }
+
+  if (format === 'SIMPLE_PLACE') {
+    const r = runners[idxs[0]];
+    const modelProb = r.placeProb;
+    const estOdds = r.estPlaceOdds;
+    return { modelProb, estOdds, ev: Number((modelProb * estOdds - 1).toFixed(4)) };
+  }
+
+  const oddsList = idxs.map((i) => Math.max(1.1, runners[i].currentOdds));
+  const avgOdds = oddsList.reduce((s, v) => s + v, 0) / Math.max(1, oddsList.length);
+
+  // Ordered or multi-rank formulas use clean market-calibrated estimates
+  if (format === 'COUPLE_ORDRE') {
+    const estOdds = Number(Math.min(350, Math.max(4, Math.sqrt(oddsList[0] * oddsList[1]) * 3.1)).toFixed(2));
+    const rA = runners[idxs[0]];
+    const rB = runners[idxs[1]];
+    const modelProb = Number(Math.min(0.45, Math.max(0.005, rA.winProb * (rB.placeProb * 0.48))).toFixed(4));
+    return { modelProb, estOdds, ev: Number((modelProb * estOdds - 1).toFixed(4)) };
+  }
+
+  if (format === 'TRIO_ORDRE') {
+    const estOdds = Number(
+      Math.min(1800, Math.max(12, Math.cbrt(oddsList[0] * oddsList[1] * oddsList[2]) * 13.5)).toFixed(2),
+    );
+    const modelProb = Number(
+      Math.min(0.25, Math.max(0.002, runners[idxs[0]].winProb * runners[idxs[1]].placeProb * runners[idxs[2]].placeProb * 0.25)).toFixed(4),
+    );
+    return { modelProb, estOdds, ev: Number((modelProb * estOdds - 1).toFixed(4)) };
+  }
+
+  if (format === 'TIERCE') {
+    const estOdds = Number(
+      Math.min(900, Math.max(6.5, Math.cbrt(oddsList[0] * oddsList[1] * oddsList[2]) * 5.8)).toFixed(2),
+    );
+    const modelProb = Number(
+      Math.min(0.35, Math.max(0.005, runners[idxs[0]].winProb * runners[idxs[1]].placeProb * runners[idxs[2]].placeProb * 0.55)).toFixed(4),
+    );
+    return { modelProb, estOdds, ev: Number((modelProb * estOdds - 1).toFixed(4)) };
+  }
+
+  if (format === 'QUARTE_PLUS') {
+    const estOdds = Number(Math.min(1600, Math.max(10, avgOdds * 6.4)).toFixed(2));
+    const modelProb = Number(Math.min(0.2, Math.max(0.003, (1 - rule.takeoutRate) / estOdds)).toFixed(4));
+    return { modelProb, estOdds, ev: Number((modelProb * estOdds - 1).toFixed(4)) };
+  }
+
+  if (format === 'SUPER4') {
+    const estOdds = Number(Math.min(3500, Math.max(25, avgOdds * 18)).toFixed(2));
+    const modelProb = Number(Math.min(0.12, Math.max(0.002, (1 - rule.takeoutRate) / estOdds)).toFixed(4));
+    return { modelProb, estOdds, ev: Number((modelProb * estOdds - 1).toFixed(4)) };
+  }
+
+  const winProbs = runners.map((r) => r.winProb);
+  const sumPlace = runners.reduce((s, r) => s + r.placeProb, 0) || 1;
+  const placeStrengths = runners.map((r) => r.placeProb / sumPlace);
+
+  const mktWin = runners.map((r) => r.marketWinProb);
+  const mktPlaceSum = runners.reduce((s, r) => s + r.marketPlaceProb, 0) || 1;
+  const mktPlaceStrengths = runners.map((r) => r.marketPlaceProb / mktPlaceSum);
+
+  const baseIdxs = idxs.slice(0, rule.selectionSize);
+  if (format === 'MULTI') {
+    const mProb =
+      idxs.length === 5
+        ? unorderedTopKProb(idxs, winProbs, placeStrengths, 4)
+        : idxs.length === 4
+          ? unorderedTopKProb(idxs, winProbs, placeStrengths, 4)
+          : Math.min(0.7, unorderedTopKProb(idxs.slice(0, 5), winProbs, placeStrengths, 4) * (idxs.length === 6 ? 1.55 : 2.1));
+    const mult = idxs.length === 4 ? 7.2 : idxs.length === 5 ? 3.8 : idxs.length === 6 ? 2.1 : 1.3;
+    const estOdds = Number(Math.min(1200, Math.max(2.5, avgOdds * mult)).toFixed(2));
+    return {
+      modelProb: Number(mProb.toFixed(4)),
+      estOdds,
+      ev: Number((mProb * estOdds - 1).toFixed(4)),
+    };
+  }
+
+  let topK = 2;
+  let minOdds = 2.0;
+  let maxOdds = 180;
+  let minMkt = 0.004;
+
+  switch (format) {
+    case 'COUPLE_GAGNANT':
+      topK = 2;
+      minOdds = 2.0;
+      maxOdds = 180;
+      minMkt = 0.004;
+      break;
+    case 'COUPLE_PLACE':
+      topK = 3;
+      minOdds = 1.6;
+      maxOdds = 65;
+      minMkt = 0.01;
+      break;
+    case 'DEUX_SUR_QUATRE':
+      topK = 4;
+      minOdds = 1.5;
+      maxOdds = 45;
+      minMkt = 0.015;
+      break;
+    case 'TRIO':
+      topK = 3;
+      minOdds = 4.0;
+      maxOdds = 350;
+      minMkt = 0.002;
+      break;
+    case 'PICK5':
+      topK = 5;
+      minOdds = 15.0;
+      maxOdds = 1200;
+      minMkt = 0.0005;
+      break;
+    case 'QUINTE':
+      topK = 5;
+      minOdds = 18.0;
+      maxOdds = 1500;
+      minMkt = 0.0004;
+      break;
+  }
+
+  const modelProb = unorderedTopKProb(baseIdxs, winProbs, placeStrengths, topK);
+  const mktProb = unorderedTopKProb(baseIdxs, mktWin, mktPlaceStrengths, topK);
+  const estOdds = Number(Math.min(maxOdds, Math.max(minOdds, (1 - rule.takeoutRate) / Math.max(minMkt, mktProb))).toFixed(2));
+  const ev = Number((modelProb * estOdds - 1).toFixed(4));
+  return {
+    modelProb: Number(modelProb.toFixed(4)),
+    estOdds,
+    ev,
+  };
+}
+
+export const MIN_BET_LEAD_TIME_MS = 0;
+export const WARNING_BET_LEAD_TIME_MS = 15 * 60 * 1000;
+
+export function getRaceBettingStatus(
+  race: { startTime?: string | null; isFinished?: boolean },
+  nowMs = Date.now(),
+): {
+  allowed: boolean;
+  warning: boolean;
+  reason?: string;
+  warningMessage?: string;
+  minutesRemaining: number | null;
+} {
+  if (race.isFinished) {
+    return {
+      allowed: false,
+      warning: false,
+      reason: 'Course terminée · Mises fermées',
+      minutesRemaining: 0,
+    };
+  }
+  if (!race.startTime) {
+    return { allowed: true, warning: false, minutesRemaining: null };
+  }
+  const startMs = Date.parse(race.startTime);
+  if (!Number.isFinite(startMs)) {
+    return { allowed: true, warning: false, minutesRemaining: null };
+  }
+  const diffMs = startMs - nowMs;
+  if (diffMs <= MIN_BET_LEAD_TIME_MS) {
+    return {
+      allowed: false,
+      warning: false,
+      reason: 'Départ atteint · Mises fermées',
+      minutesRemaining: 0,
+    };
+  }
+  const minsRemaining = Math.ceil(diffMs / 60_000);
+  if (diffMs <= WARNING_BET_LEAD_TIME_MS) {
+    const displayMins = Math.max(1, Math.min(15, minsRemaining));
+    return {
+      allowed: true,
+      warning: true,
+      warningMessage: `Départ dans ${displayMins} min · Fermeture au départ exact`,
+      minutesRemaining: minsRemaining,
+    };
+  }
+  return {
+    allowed: true,
+    warning: false,
+    minutesRemaining: minsRemaining,
+  };
+}

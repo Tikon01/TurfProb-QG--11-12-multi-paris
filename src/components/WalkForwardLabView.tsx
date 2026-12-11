@@ -1,0 +1,720 @@
+import { useEffect, useRef, useState } from 'react';
+import { RefreshCw, RotateCcw, Save } from 'lucide-react';
+import type { BetFormat, EngineConfig, MultiBetRiskProfile, TrackRecordSummary } from '../types/turf';
+import {
+  FORMAT_LABELS,
+  fmtBrier,
+  fmtEur,
+  fmtInt,
+  fmtLastSync,
+  fmtPct,
+  loadLocalEngineConfig,
+  recalibrateEngine,
+  resetEngine,
+  saveEngineConfig,
+  saveLocalEngineConfig,
+} from '../lib/api';
+
+interface WalkForwardLabViewProps {
+  summary: TrackRecordSummary;
+  onConfigDraftSaved: (cfg: EngineConfig) => void;
+  onNotify?: (message: string) => void;
+  onSummaryUpdated: (next: TrackRecordSummary, message: string) => void;
+}
+
+const ALL_FORMATS: BetFormat[] = [
+  'SIMPLE_GAGNANT',
+  'SIMPLE_PLACE',
+  'COUPLE_GAGNANT',
+  'COUPLE_PLACE',
+  'DEUX_SUR_QUATRE',
+  'TRIO',
+  'MULTI',
+  'PICK5',
+  'QUINTE',
+];
+
+export function WalkForwardLabView({
+  summary,
+  onConfigDraftSaved,
+  onNotify,
+  onSummaryUpdated,
+}: WalkForwardLabViewProps) {
+  const [config, setConfig] = useState<EngineConfig>(() => {
+    const local = loadLocalEngineConfig();
+    if (local && local.userCustomized && !summary.configUserCustomized) {
+      return { ...local.config };
+    }
+    return { ...summary.config };
+  });
+  const [note, setNote] = useState('');
+  const [running, setRunning] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [savedAt, setSavedAt] = useState<string | null>(
+    () => summary.configSavedAt ?? loadLocalEngineConfig()?.savedAt ?? null,
+  );
+  const [error, setError] = useState<string | null>(null);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveSeqRef = useRef(0);
+  const pendingSaveRef = useRef(false);
+  const latestDraftRef = useRef<EngineConfig>(config);
+  const onConfigDraftSavedRef = useRef(onConfigDraftSaved);
+
+  useEffect(() => {
+    onConfigDraftSavedRef.current = onConfigDraftSaved;
+  }, [onConfigDraftSaved]);
+
+  useEffect(() => {
+    if (pendingSaveRef.current) return;
+    const local = loadLocalEngineConfig();
+    if (local?.userCustomized && !summary.configUserCustomized) {
+      return;
+    }
+    setConfig({ ...summary.config });
+    latestDraftRef.current = { ...summary.config };
+    if (summary.configSavedAt) setSavedAt(summary.configSavedAt);
+  }, [summary.config, summary.configSavedAt, summary.configUserCustomized]);
+
+  const updateConfig = (updater: (prev: EngineConfig) => EngineConfig) => {
+    const seq = ++saveSeqRef.current;
+    pendingSaveRef.current = true;
+    setConfig((prev) => {
+      const next = updater(prev);
+      latestDraftRef.current = next;
+      const localTs = saveLocalEngineConfig(next, new Date().toISOString(), true);
+      setSavedAt(localTs);
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
+        void saveEngineConfig(next)
+          .then((res) => {
+            if (saveSeqRef.current === seq) {
+              pendingSaveRef.current = false;
+              const ts = res.configSavedAt ?? localTs;
+              saveLocalEngineConfig(res.config, ts, true);
+              setSavedAt(ts);
+              onConfigDraftSavedRef.current(res.config);
+            }
+          })
+          .catch(() => {
+            if (saveSeqRef.current === seq) {
+              pendingSaveRef.current = false;
+            }
+          });
+      }, 200);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        const draft = latestDraftRef.current;
+        saveLocalEngineConfig(draft, new Date().toISOString(), true);
+        onConfigDraftSavedRef.current(draft);
+        void saveEngineConfig(draft).catch(() => null);
+      }
+    };
+  }, []);
+
+  const toggleFormat = (format: BetFormat) => {
+    updateConfig((prev) => {
+      const exists = prev.enabledFormats.includes(format);
+      if (exists && prev.enabledFormats.length === 1) return prev;
+      return {
+        ...prev,
+        enabledFormats: exists
+          ? prev.enabledFormats.filter((f) => f !== format)
+          : [...prev.enabledFormats, format],
+      };
+    });
+  };
+
+  const handleSaveConfig = async () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    saveSeqRef.current++;
+    pendingSaveRef.current = false;
+    setSaving(true);
+    setError(null);
+    try {
+      const localTs = saveLocalEngineConfig(config, new Date().toISOString(), true);
+      const configChanged = JSON.stringify(config) !== JSON.stringify(summary.config);
+      if (configChanged) {
+        const next = await recalibrateEngine(
+          config,
+          note || 'Sauvegarde manuelle des réglages Walk-Forward',
+        );
+        const ts = next.configSavedAt ?? localTs;
+        saveLocalEngineConfig(next.config, ts, true);
+        setConfig({ ...next.config });
+        latestDraftRef.current = { ...next.config };
+        setSavedAt(ts);
+        onSummaryUpdated(next, 'Réglages du moteur Walk-Forward sauvegardés et appliqués.');
+      } else {
+        const res = await saveEngineConfig(config);
+        const ts = res.configSavedAt ?? localTs;
+        saveLocalEngineConfig(res.config, ts, true);
+        setSavedAt(ts);
+        onConfigDraftSaved(res.config);
+        onNotify?.('Réglages du moteur Walk-Forward sauvegardés durablement.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Échec de la sauvegarde des réglages');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRecalculate = async () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    saveSeqRef.current++;
+    pendingSaveRef.current = false;
+    setRunning(true);
+    setError(null);
+    try {
+      const next = await recalibrateEngine(config, note || undefined);
+      const ts = next.configSavedAt ?? new Date().toISOString();
+      saveLocalEngineConfig(next.config, ts, true);
+      setConfig({ ...next.config });
+      latestDraftRef.current = { ...next.config };
+      setSavedAt(ts);
+      setNote('');
+      onSummaryUpdated(
+        next,
+        `Walk-Forward recalculé et enregistré (${fmtInt(next.datasetStats.totalRunners)} partants) · ROI ${fmtPct(next.headline.v2CalRoiPct, true)}`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Échec du recalcul Walk-Forward');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleReset = async () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    saveSeqRef.current++;
+    pendingSaveRef.current = false;
+    setRunning(true);
+    setError(null);
+    try {
+      const next = await resetEngine();
+      const ts = next.configSavedAt ?? new Date().toISOString();
+      saveLocalEngineConfig(next.config, ts, false);
+      setConfig({ ...next.config });
+      latestDraftRef.current = { ...next.config };
+      setSavedAt(ts);
+      onSummaryUpdated(next, 'Paramètres optimaux Walk-Forward V2 restaurés.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Échec de la réinitialisation');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between border-b border-slate-200 dark:border-slate-800 pb-5">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            Moteur Walk-Forward & Hyperparamètres L2 / Kelly
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            Chaque recalcul réentraîne les 8 modèles séparés (4 disciplines × Gagnant/Placé) jour après jour (J-1 → J)
+            sur l’intégralité des {fmtInt(summary.datasetStats.totalRunners)} partants
+          </p>
+        </div>
+        <div className="flex flex-col items-end gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={running || saving}
+              onClick={handleReset}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Réinitialiser
+            </button>
+            <button
+              type="button"
+              disabled={running || saving}
+              onClick={handleSaveConfig}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/60 border border-teal-300 dark:border-teal-700 rounded-md hover:bg-teal-100 dark:hover:bg-teal-900/60 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {saving ? 'Sauvegarde...' : 'Sauvegarder'}
+            </button>
+            <button
+              type="button"
+              disabled={running || saving}
+              onClick={handleRecalculate}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${running ? 'animate-spin' : ''}`} />
+              {running ? 'Recalcul sur 91 454 partants...' : 'Recalculer le Track-Record'}
+            </button>
+          </div>
+          {savedAt && (
+            <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+              Réglages sauvegardés : {fmtLastSync(savedAt)}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-4 border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 rounded-md text-xs text-rose-700 dark:text-rose-300">
+          {error}
+        </div>
+      )}
+
+      {/* Current Live Result Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800 text-xs">
+        <div className="p-4">
+          <span className="text-slate-500 dark:text-slate-400">Dernier calcul</span>
+          <p className="mt-1 text-base font-semibold font-mono-num text-slate-900 dark:text-slate-100">
+            {summary.datasetStats.computeTimeMs} ms
+          </p>
+        </div>
+        <div className="p-4">
+          <span className="text-slate-500 dark:text-slate-400">Brier Gagnant</span>
+          <p className="mt-1 text-base font-semibold font-mono-num text-slate-900 dark:text-slate-100">
+            {fmtBrier(summary.headline.v2CalBrierWin)}
+          </p>
+        </div>
+        <div className="p-4">
+          <span className="text-slate-500 dark:text-slate-400">Brier Placé</span>
+          <p className="mt-1 text-base font-semibold font-mono-num text-slate-900 dark:text-slate-100">
+            {fmtBrier(summary.headline.v2CalBrierPlace)}
+          </p>
+        </div>
+        <div className="p-4">
+          <span className="text-slate-500 dark:text-slate-400">ROI Walk-Forward</span>
+          <p className="mt-1 text-base font-semibold font-mono-num text-emerald-700 dark:text-emerald-400">
+            {fmtPct(summary.headline.v2CalRoiPct, true)}
+          </p>
+        </div>
+        <div className="p-4">
+          <span className="text-slate-500 dark:text-slate-400">Profit net</span>
+          <p className="mt-1 text-base font-semibold font-mono-num text-emerald-700 dark:text-emerald-400">
+            {fmtEur(summary.headline.v2CalNetProfit, true)}
+          </p>
+        </div>
+      </div>
+
+      {/* Controls Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Optimization & Calibration */}
+        <section className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 p-6 space-y-5">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            Apprentissage supervisé L2 & calibration
+          </h2>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
+              Méthode de calibration hors-échantillon (tranches de cotes)
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              {(['NONE', 'PLATT', 'PLATT_ISOTONIC'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => updateConfig((prev) => ({ ...prev, calibrationMode: mode }))}
+                  className={`px-3 py-2 text-xs font-medium rounded-md border transition-colors ${
+                    config.calibrationMode === mode
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {mode === 'NONE'
+                    ? 'Brut (Sans)'
+                    : mode === 'PLATT'
+                      ? 'Platt seul'
+                      : 'Platt + Isotonique'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-medium text-slate-700 dark:text-slate-300">Régularisation L2 (λ)</span>
+                <span className="font-mono-num text-slate-900 dark:text-slate-100">{config.l2Lambda.toFixed(4)}</span>
+              </div>
+              <input
+                type="range"
+                min={0.0005}
+                max={0.03}
+                step={0.0005}
+                value={config.l2Lambda}
+                onChange={(e) => updateConfig((p) => ({ ...p, l2Lambda: Number(e.target.value) }))}
+                className="w-full accent-teal-700"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-medium text-slate-700 dark:text-slate-300">Taux d’apprentissage (η)</span>
+                <span className="font-mono-num text-slate-900 dark:text-slate-100">
+                  {config.learningRate.toFixed(3)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.004}
+                max={0.05}
+                step={0.002}
+                value={config.learningRate}
+                onChange={(e) => updateConfig((p) => ({ ...p, learningRate: Number(e.target.value) }))}
+                className="w-full accent-teal-700"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Note d’audit (enregistrée dans calibration_logs)
+              </label>
+              <input
+                type="text"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="Ex: Test régularisation L2 renforcée sur Trot Attelé..."
+                className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Kelly Sizing & EV Thresholds */}
+        <section className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 p-6 space-y-5">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            Seuils EV séparés & gestion de mise Kelly fractionné
+          </h2>
+
+          <div className="space-y-4">
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-medium text-slate-700 dark:text-slate-300">Fraction de Kelly (α)</span>
+                <span className="font-mono-num text-slate-900 dark:text-slate-100">
+                  {Math.round(config.kellyFraction * 100)} % Kelly
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.05}
+                max={0.6}
+                step={0.05}
+                value={config.kellyFraction}
+                onChange={(e) => updateConfig((p) => ({ ...p, kellyFraction: Number(e.target.value) }))}
+                className="w-full accent-teal-700"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  EV min Gagnant (%)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={35}
+                  step={1}
+                  value={Math.round(config.minEvWin * 100)}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateConfig((p) => ({ ...p, minEvWin: Math.max(0.01, Math.min(0.35, v / 100)) }));
+                  }}
+                  className="w-full px-3 py-1.5 text-sm font-mono-num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  EV min Placé (%)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  step={1}
+                  value={Math.round(config.minEvPlace * 100)}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateConfig((p) => ({ ...p, minEvPlace: Math.max(0.01, Math.min(0.3, v / 100)) }));
+                  }}
+                  className="w-full px-3 py-1.5 text-sm font-mono-num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  EV min Exotiques (%)
+                </label>
+                <input
+                  type="number"
+                  min={2}
+                  max={45}
+                  step={1}
+                  value={Math.round(config.minEvExotic * 100)}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateConfig((p) => ({ ...p, minEvExotic: Math.max(0.02, Math.min(0.45, v / 100)) }));
+                  }}
+                  className="w-full px-3 py-1.5 text-sm font-mono-num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Bankroll de référence (€)
+                </label>
+                <input
+                  type="number"
+                  min={100}
+                  max={50000}
+                  step={100}
+                  value={config.bankroll}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateConfig((p) => ({ ...p, bankroll: Math.max(100, Math.min(50000, v)) }));
+                  }}
+                  className="w-full px-3 py-1.5 text-sm font-mono-num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Plafond mise global (% BK)
+                </label>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={6}
+                  step={0.5}
+                  value={Number((config.maxStakePct * 100).toFixed(1))}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateConfig((p) => ({ ...p, maxStakePct: Math.max(0.005, Math.min(0.06, v / 100)) }));
+                  }}
+                  className="w-full px-3 py-1.5 text-sm font-mono-num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Active PMU Formats */}
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+            <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
+              Formats PMU actifs dans le sélecteur
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {ALL_FORMATS.map((fmt) => {
+                const active = config.enabledFormats.includes(fmt);
+                return (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => toggleFormat(fmt)}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded border text-left transition-colors ${
+                      active
+                        ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 border-teal-400 dark:border-teal-700'
+                        : 'bg-white dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    {FORMAT_LABELS[fmt]}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Section 3: Multi-Paris, Dutching & Gestion de Risque Quotidien */}
+      <section className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Optimisation Multi-Paris, Dutching &amp; Risque Quotidien
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Paramètre directement l’optimiseur de scénarios quotidiens (Dutching Multi-Bases, Bouclier Placé, Champ
+              Réduit Flexi, Kelly Multi-Issues et Stop-Loss journalier).
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
+                Profil de construction des scénarios
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    ['CONSERVATIVE', 'Prudent (Régularité)'],
+                    ['BALANCED', 'Équilibré (Pro)'],
+                    ['AGGRESSIVE', 'Dynamique (Rapports)'],
+                  ] as Array<[MultiBetRiskProfile, string]>
+                ).map(([mode, lbl]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => updateConfig((p) => ({ ...p, multiBetMode: mode }))}
+                    className={`px-3 py-2 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                      (config.multiBetMode ?? 'BALANCED') === mode
+                        ? 'bg-teal-700 text-white border-teal-700'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Chevaux max en Dutching
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {([2, 3] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => updateConfig((p) => ({ ...p, dutchingMaxRunners: cnt }))}
+                      className={`py-1.5 text-xs font-mono-num font-medium rounded border cursor-pointer ${
+                        (config.dutchingMaxRunners ?? 3) === cnt
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      {cnt} chevaux
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Associés Champ Réduit (X)
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {([2, 3, 4] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => updateConfig((p) => ({ ...p, champReduitMaxAssoc: cnt }))}
+                      className={`py-1.5 text-xs font-mono-num font-medium rounded border cursor-pointer ${
+                        (config.champReduitMaxAssoc ?? 3) === cnt
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      +{cnt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <label className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 cursor-pointer">
+              <div>
+                <span className="block text-xs font-medium text-slate-800 dark:text-slate-200">
+                  Flexi 50 % automatique sur combinés multi-chevaux
+                </span>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  Divise le coût du Champ Réduit (Couplé, Trio, Multi) tout en couvrant plus d’associés
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.preferFlexi !== false}
+                onChange={(e) => updateConfig((p) => ({ ...p, preferFlexi: e.target.checked }))}
+                className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+            </label>
+          </div>
+
+          <div className="space-y-4">
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  Probabilité minimale de gain par scénario
+                </span>
+                <span className="font-mono-num text-slate-900 dark:text-slate-100">
+                  {Math.round((config.minScenarioHitProb ?? 0.48) * 100)} %
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.25}
+                max={0.75}
+                step={0.01}
+                value={config.minScenarioHitProb ?? 0.48}
+                onChange={(e) => updateConfig((p) => ({ ...p, minScenarioHitProb: Number(e.target.value) }))}
+                className="w-full accent-teal-700"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  Enveloppe quotidienne maximale (% Bankroll / jour)
+                </span>
+                <span className="font-mono-num text-slate-900 dark:text-slate-100">
+                  {Math.round((config.dailyBudgetPct ?? 0.16) * 100)} % BK ({fmtEur(config.bankroll * (config.dailyBudgetPct ?? 0.16))})
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.05}
+                max={0.35}
+                step={0.01}
+                value={config.dailyBudgetPct ?? 0.16}
+                onChange={(e) => updateConfig((p) => ({ ...p, dailyBudgetPct: Number(e.target.value) }))}
+                className="w-full accent-teal-700"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  Stop-Loss quotidien (% Bankroll / jour)
+                </span>
+                <span className="font-mono-num text-slate-900 dark:text-slate-100">
+                  {Math.round((config.dailyStopLossPct ?? 0.1) * 100)} % BK (-{fmtEur(config.bankroll * (config.dailyStopLossPct ?? 0.1))})
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.03}
+                max={0.25}
+                step={0.01}
+                value={config.dailyStopLossPct ?? 0.1}
+                onChange={(e) => updateConfig((p) => ({ ...p, dailyStopLossPct: Number(e.target.value) }))}
+                className="w-full accent-teal-700"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
