@@ -888,7 +888,6 @@ export function estimateSelectionMetrics(
   const mktPlaceSum = runners.reduce((s, r) => s + r.marketPlaceProb, 0) || 1;
   const mktPlaceStrengths = runners.map((r) => r.marketPlaceProb / mktPlaceSum);
 
-  const baseIdxs = idxs.slice(0, rule.selectionSize);
   if (format === 'MULTI') {
     const mProb =
       idxs.length === 5
@@ -949,12 +948,58 @@ export function estimateSelectionMetrics(
       break;
   }
 
-  const modelProb = unorderedTopKProb(baseIdxs, winProbs, placeStrengths, topK);
-  const mktProb = unorderedTopKProb(baseIdxs, mktWin, mktPlaceStrengths, topK);
-  const estOdds = Number(Math.min(maxOdds, Math.max(minOdds, (1 - rule.takeoutRate) / Math.max(minMkt, mktProb))).toFixed(2));
-  const ev = Number((modelProb * estOdds - 1).toFixed(4));
+  const kSize = Math.min(rule.selectionSize, idxs.length);
+  if (idxs.length <= kSize) {
+    const baseIdxs = idxs.slice(0, kSize);
+    const modelProb = unorderedTopKProb(baseIdxs, winProbs, placeStrengths, topK);
+    const mktProb = unorderedTopKProb(baseIdxs, mktWin, mktPlaceStrengths, topK);
+    const estOdds = Number(Math.min(maxOdds, Math.max(minOdds, (1 - rule.takeoutRate) / Math.max(minMkt, mktProb))).toFixed(2));
+    const ev = Number((modelProb * estOdds - 1).toFixed(4));
+    return {
+      modelProb: Number(modelProb.toFixed(4)),
+      estOdds,
+      ev,
+    };
+  }
+
+  // Combined unordered ticket (e.g. 3+ horses in Couplé Placé / 2sur4 or 4+ in Trio): aggregate across all unit combos
+  const subCombos: number[][] = [];
+  const buildCombos = (start: number, cur: number[]) => {
+    if (cur.length === kSize) {
+      subCombos.push([...cur]);
+      return;
+    }
+    for (let i = start; i <= idxs.length - (kSize - cur.length); i++) {
+      cur.push(idxs[i]);
+      buildCombos(i + 1, cur);
+      cur.pop();
+    }
+  };
+  buildCombos(0, []);
+
+  let sumProb = 0;
+  let sumExpectedMult = 0;
+  let prodMiss = 1;
+  for (const combo of subCombos) {
+    const pCombo = unorderedTopKProb(combo, winProbs, placeStrengths, topK);
+    const mktCombo = unorderedTopKProb(combo, mktWin, mktPlaceStrengths, topK);
+    const oCombo = Math.min(maxOdds, Math.max(minOdds, (1 - rule.takeoutRate) / Math.max(minMkt, mktCombo)));
+    sumProb += pCombo;
+    sumExpectedMult += pCombo * oCombo;
+    prodMiss *= 1 - Math.min(0.95, pCombo);
+  }
+
+  const combisCount = Math.max(1, subCombos.length);
+  const avgUnitOdds = sumProb > 1e-6 ? sumExpectedMult / sumProb : minOdds;
+  const estOdds = Number(Math.min(maxOdds, Math.max(minOdds, avgUnitOdds)).toFixed(2));
+  const ev = Number((sumExpectedMult / combisCount - 1).toFixed(4));
+  const canMultiHit = format === 'COUPLE_PLACE' || format === 'DEUX_SUR_QUATRE';
+  const hitProb = canMultiHit
+    ? Math.min(0.95, Math.max(0.005, 1 - prodMiss))
+    : Math.min(0.95, Math.max(0.005, sumProb));
+
   return {
-    modelProb: Number(modelProb.toFixed(4)),
+    modelProb: Number(hitProb.toFixed(4)),
     estOdds,
     ev,
   };

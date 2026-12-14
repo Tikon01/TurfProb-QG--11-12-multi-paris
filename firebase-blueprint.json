@@ -1,0 +1,255 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil cloud privé de l’utilisateur authentifié Prob QG et horodatage de réinitialisation du portefeuille.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase Auth du propriétaire."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Nom affiché issu de Google Auth."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200,
+          "description": "Adresse e-mail vérifiée (isolée dans le document propriétaire)."
+        },
+        "lastSimResetAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Horodatage ISO de la dernière réinitialisation du simulateur."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp serveur de création."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp serveur de mise à jour."
+        }
+      },
+      "required": ["ownerId", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "EngineSettings": {
+      "title": "EngineSettings",
+      "description": "Paramètres sauvegardés du moteur quantitatif Walk-Forward et de l’automatisation T-1m.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "l2Lambda": { "type": "number" },
+        "learningRate": { "type": "number" },
+        "calibrationMode": {
+          "type": "string",
+          "enum": ["NONE", "PLATT", "PLATT_ISOTONIC"]
+        },
+        "kellyFraction": { "type": "number" },
+        "minEvWin": { "type": "number" },
+        "minEvPlace": { "type": "number" },
+        "minEvExotic": { "type": "number" },
+        "maxStakePct": { "type": "number" },
+        "bankroll": { "type": "number" },
+        "enabledFormats": {
+          "type": "array",
+          "description": "Liste des formats de paris PMU activés (max 14)."
+        },
+        "pmuPool": {
+          "type": "string",
+          "enum": ["OFFLINE", "INTERNET"]
+        },
+        "recommendationOpenness": { "type": "number" },
+        "multiBetMode": {
+          "type": "string",
+          "enum": ["CONSERVATIVE", "BALANCED", "AGGRESSIVE"]
+        },
+        "dutchingMaxRunners": { "type": "number" },
+        "champReduitMaxAssoc": { "type": "number" },
+        "minScenarioHitProb": { "type": "number" },
+        "dailyBudgetPct": { "type": "number" },
+        "dailyStopLossPct": { "type": "number" },
+        "preferFlexi": { "type": "boolean" },
+        "autoValidatePreStart": { "type": "boolean" },
+        "autoValidateLeadSeconds": { "type": "number" },
+        "configSavedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "userCustomized": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "l2Lambda",
+        "learningRate",
+        "calibrationMode",
+        "kellyFraction",
+        "minEvWin",
+        "minEvPlace",
+        "minEvExotic",
+        "maxStakePct",
+        "bankroll",
+        "enabledFormats",
+        "configSavedAt",
+        "userCustomized",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SimulationBet": {
+      "title": "SimulationBet",
+      "description": "Ticket de simulation Kelly / Auto T-1m enregistré dans le portefeuille de l’utilisateur.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "betId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "raceId": { "type": "number" },
+        "raceKey": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "raceTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "hippodrome": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "raceDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "raceStartTime": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "betFormat": {
+          "type": "string",
+          "enum": [
+            "SIMPLE_GAGNANT",
+            "SIMPLE_PLACE",
+            "COUPLE_GAGNANT",
+            "COUPLE_PLACE",
+            "COUPLE_ORDRE",
+            "DEUX_SUR_QUATRE",
+            "TRIO",
+            "TRIO_ORDRE",
+            "TIERCE",
+            "QUARTE_PLUS",
+            "SUPER4",
+            "MULTI",
+            "PICK5",
+            "QUINTE"
+          ]
+        },
+        "selection": {
+          "type": "array",
+          "description": "Numéros PMU sélectionnés (1 à 8 partants)."
+        },
+        "selectionLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "stake": { "type": "number" },
+        "oddsAtBet": { "type": "number" },
+        "modelProb": { "type": "number" },
+        "evExpected": { "type": "number" },
+        "kellyRecommended": { "type": "number" },
+        "isRecommended": { "type": "boolean" },
+        "autoPlaced": { "type": "boolean" },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "WON", "LOST"]
+        },
+        "winRank": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "payoutReturn": { "type": "number" },
+        "netProfit": { "type": "number" },
+        "frozenAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "betCreatedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "betId",
+        "raceId",
+        "raceKey",
+        "raceTitle",
+        "hippodrome",
+        "raceDate",
+        "betFormat",
+        "selection",
+        "selectionLabel",
+        "stake",
+        "oddsAtBet",
+        "modelProb",
+        "evExpected",
+        "kellyRecommended",
+        "status",
+        "payoutReturn",
+        "netProfit",
+        "frozenAt",
+        "betCreatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profil cloud privé du propriétaire (PII isolée : e-mail, nom et dernier reset simulateur)."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/EngineSettings" },
+      "description": "Sous-collection de configuration du moteur Walk-Forward et d’automatisation T-1m (document 'engine')."
+    },
+    "/users/{userId}/simulationBets/{betId}": {
+      "schema": { "$ref": "#/entities/SimulationBet" },
+      "description": "Sous-collection des tickets de simulation Kelly et paris automatiques T-1m."
+    }
+  }
+}

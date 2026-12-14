@@ -41,6 +41,7 @@ export interface EngineConfig {
   bankroll: number;
   enabledFormats: BetFormat[];
   pmuPool?: PmuPool;
+  recommendationOpenness?: number;
   // Multi-Paris & Scenario Optimizer parameters
   multiBetMode?: MultiBetRiskProfile;
   dutchingMaxRunners?: 2 | 3;
@@ -49,6 +50,8 @@ export interface EngineConfig {
   dailyBudgetPct?: number;
   dailyStopLossPct?: number;
   preferFlexi?: boolean;
+  autoValidatePreStart?: boolean;
+  autoValidateLeadSeconds?: number;
 }
 
 export type TacticalRole =
@@ -488,6 +491,7 @@ export interface SimulationBet {
   evExpected: number;
   kellyRecommended: number;
   isRecommended?: boolean;
+  autoPlaced?: boolean;
   status: 'PENDING' | 'WON' | 'LOST';
   winRank?: string | null;
   payoutReturn: number;

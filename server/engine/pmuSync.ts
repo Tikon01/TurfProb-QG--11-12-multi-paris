@@ -89,8 +89,11 @@ function flattenArrivee(raw: unknown): number[] {
   return out;
 }
 
-function isDefinitiveArrivalStatus(rawStatus: unknown): boolean {
-  return String(rawStatus || '').trim().toUpperCase().includes('ARRIVEE_DEFINITIVE');
+function isDefinitiveArrivalStatus(rawStatus: unknown, officialOrder: number[] = []): boolean {
+  const up = String(rawStatus || '').trim().toUpperCase();
+  if (up.includes('ARRIVEE_DEFINITIVE')) return true;
+  if ((up === 'FIN_COURSE' || up.includes('TERMINEE')) && officialOrder.length >= 2) return true;
+  return false;
 }
 
 const CACHE_VERSION = 5;
@@ -294,16 +297,29 @@ export async function syncPmuWithDataset(
 ): Promise<PmuSyncResult> {
   const todayParis = getParisTodayDate();
   const yesterdayParis = getParisDateOffset(-1);
+  const lookbackStart = getParisDateOffset(-14);
 
-  const hasPastUnfinishedRecent = dataset.races.some(
-    (r) => r.raceDate >= getParisDateOffset(-3) && r.raceDate < todayParis && !r.isFinished,
-  );
-  const hasYesterday = dataset.races.some((r) => r.raceDate === yesterdayParis);
-
-  const datesToSync: string[] = [todayParis];
-  if (!hasYesterday || hasPastUnfinishedRecent) {
-    datesToSync.unshift(yesterdayParis);
+  const datesSetToSync = new Set<string>();
+  // 1. Any past date within the last 14 days that still has unfinished races (waiting on ARRIVEE_DEFINITIVE / FIN_COURSE)
+  for (const r of dataset.races) {
+    if (r.raceDate >= lookbackStart && r.raceDate < todayParis && !r.isFinished) {
+      datesSetToSync.add(r.raceDate);
+    }
   }
+  // 2. Any missing calendar day between recent dataset end (up to 7 days back) and today
+  const gapFloor = getParisDateOffset(-7);
+  for (let delta = -7; delta < 0; delta++) {
+    const d = getParisDateOffset(delta);
+    if (d >= gapFloor && (!dataset.dateEnd || d >= dataset.dateEnd) && !dataset.races.some((r) => r.raceDate === d)) {
+      datesSetToSync.add(d);
+    }
+  }
+  if (!dataset.races.some((r) => r.raceDate === yesterdayParis)) {
+    datesSetToSync.add(yesterdayParis);
+  }
+  datesSetToSync.add(todayParis);
+
+  const datesToSync = Array.from(datesSetToSync).sort();
 
   const raceIdxByKey = new Map<string, number>();
   let maxRaceId = 0;
@@ -396,7 +412,7 @@ export async function syncPmuWithDataset(
 
         const officialOrder = flattenArrivee(course.ordreArrivee);
         const statut = String(course.statut || '').trim().toUpperCase();
-        const isFinished = isDefinitiveArrivalStatus(statut);
+        const isFinished = isDefinitiveArrivalStatus(statut, officialOrder);
         const parisList: any[] = Array.isArray(course.paris) ? course.paris : [];
         const isEventRace = parisList.some((p) => String(p?.typePari || '').includes('QUINTE_PLUS'));
 
@@ -652,7 +668,7 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
   const ddmmyyyy = isoToPmuDate(race.raceDate);
   const startMs = Date.parse(race.startTime);
   const nowMs = Date.now();
-  const shouldCheckCourseStatus = Number.isFinite(startMs) && nowMs >= startMs - 60_000;
+  const shouldCheckCourseStatus = Number.isFinite(startMs) && nowMs >= startMs - 5 * 60_000;
 
   const [pJson, pInternetJson, cJson] = await Promise.all([
     fetchJsonSafe(pmuUrl(`/${ddmmyyyy}/R${race.reunionNum}/C${race.courseNum}/participants`, 'OFFLINE')),
@@ -691,7 +707,7 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
 
   const courseOrder = cJson ? flattenArrivee(cJson.ordreArrivee) : [];
   const courseStatut = String(cJson?.statut || '').trim().toUpperCase();
-  const courseFinished = isDefinitiveArrivalStatus(courseStatut);
+  const courseFinished = isDefinitiveArrivalStatus(courseStatut, courseOrder);
 
   const updatedRunners: RawRunner[] = [];
   if (activeByNum.size !== race.runners.length) oddsOrFieldsChanged = true;
@@ -789,13 +805,20 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
     (derivedOrder.length !== race.officialOrder.length ||
       derivedOrder.some((n, i) => race.officialOrder[i] !== n));
 
-  if (newlyFinished || orderUpdated || updatedRunners.length !== race.runnersCount) {
+  const remoteStartMs = Number(cJson?.heureDepart);
+  const updatedStartTime =
+    Number.isFinite(remoteStartMs) && remoteStartMs > 0
+      ? new Date(remoteStartMs).toISOString()
+      : null;
+
+  if (newlyFinished || orderUpdated || updatedRunners.length !== race.runnersCount || (updatedStartTime && updatedStartTime !== race.startTime)) {
     oddsOrFieldsChanged = true;
   }
 
   if (oddsOrFieldsChanged) {
     race.runners = updatedRunners;
     race.runnersCount = updatedRunners.length;
+    if (updatedStartTime) race.startTime = updatedStartTime;
     race.isFinished = nowFinished;
     if (nowFinished && derivedOrder.length >= 2) {
       race.officialOrder = derivedOrder;

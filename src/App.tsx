@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   BarChart3,
   Calculator,
+  Cloud,
+  CloudOff,
   Database,
   Flag,
+  KeyRound,
   Layers,
+  LogOut,
   Menu,
   Moon,
+  RefreshCw,
   Scale,
   SlidersHorizontal,
   Sun,
@@ -14,13 +20,19 @@ import {
 } from 'lucide-react';
 import type { EngineConfig, RaceFiltersState, TrackRecordSummary } from './types/turf';
 import {
+  type AuthSessionResponse,
+  fetchAuthStatus,
   fetchHealth,
   fetchSimulationBets,
   fetchSummary,
   fmtInt,
+  fmtLastSync,
   fmtPct,
   loadLocalEngineConfig,
   loadLocalSimulationBets,
+  logoutSession,
+  onAuthUnauthorized,
+  onSimulationMutation,
   recalibrateEngine,
   restoreSimulationBets,
   saveEngineConfig,
@@ -28,6 +40,18 @@ import {
   saveLocalSimulationBets,
   syncPmuLive,
 } from './lib/api';
+import { auth } from './firebase';
+import {
+  clearPendingBetsFromCloud,
+  deleteSimulationBetFromCloud,
+  loadCloudWorkspace,
+  resetSimulationPortfolioInCloud,
+  saveEngineSettingsToCloud,
+  signInWithGoogleCloud,
+  signOutFromGoogleCloud,
+  syncSimulationBetsToCloud,
+} from './lib/firestoreSync';
+import { AuthGateView, ManageAccountsModal } from './components/AuthGateView';
 import { OverviewView } from './components/OverviewView';
 import { MultiBetLabView } from './components/MultiBetLabView';
 import { RacesView } from './components/RacesView';
@@ -72,10 +96,25 @@ const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof BarChart3 }> =
   { key: 'sql', label: 'Base SQL V2', icon: Database },
 ];
 
+type AuthPhase = 'checking' | 'setup' | 'login' | 'authenticated';
+
 export default function App() {
+  const [authPhase, setAuthPhase] = useState<AuthPhase>('checking');
+  const [authUser, setAuthUser] = useState<string | null>(null);
+  const [authUsernames, setAuthUsernames] = useState<string[]>([]);
+  const [managedByEnv, setManagedByEnv] = useState(false);
+  const [manageAccountsOpen, setManageAccountsOpen] = useState(false);
+
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
+  const cloudInitializedUidRef = useRef<string | null>(null);
+  const summaryRef = useRef<TrackRecordSummary | null>(null);
+
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [summary, setSummary] = useState<TrackRecordSummary | null>(null);
-  const [bootMessage, setBootMessage] = useState('Initialisation du moteur Walk-Forward sur 91 454 partants...');
+  const [bootMessage, setBootMessage] = useState('Initialisation du moteur Walk-Forward sur l’historique PMU...');
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -84,6 +123,10 @@ export default function App() {
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isSyncingPmu, setIsSyncingPmu] = useState(false);
   const [syncVersion, setSyncVersion] = useState(0);
+
+  useEffect(() => {
+    summaryRef.current = summary;
+  }, [summary]);
 
   useEffect(() => {
     try {
@@ -103,6 +146,196 @@ export default function App() {
       setToast((current) => (current === msg ? null : current));
     }, 4500);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    const checkStatus = async () => {
+      try {
+        const status = await fetchAuthStatus();
+        if (!active) return;
+        setManagedByEnv(status.managedByEnv);
+        setAuthPhase(status.setupRequired ? 'setup' : 'login');
+      } catch {
+        if (!active) return;
+        setTimeout(checkStatus, 800);
+      }
+    };
+    void checkStatus();
+
+    const unsubscribe = onAuthUnauthorized(() => {
+      setAuthUser(null);
+      setSummary(null);
+      setManageAccountsOpen(false);
+      setAuthPhase('login');
+      showToast('Session expirée. Veuillez vous reconnecter.');
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [showToast]);
+
+  const handleAuthenticated = useCallback((session: AuthSessionResponse) => {
+    setAuthUser(session.username);
+    if (session.usernames) setAuthUsernames(session.usernames);
+    if (typeof session.managedByEnv === 'boolean') setManagedByEnv(session.managedByEnv);
+    setError(null);
+    setSummary(null);
+    setAuthPhase('authenticated');
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    await logoutSession();
+    setAuthUser(null);
+    setSummary(null);
+    setManageAccountsOpen(false);
+    setMobileMenuOpen(false);
+    cloudInitializedUidRef.current = null;
+    setAuthPhase('login');
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setFirebaseAuthReady(true);
+      if (!user) {
+        cloudInitializedUidRef.current = null;
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  const syncWithCloudWorkspace = useCallback(
+    async (user: User, notify = false) => {
+      const currentSummary = summaryRef.current;
+      if (!currentSummary) return;
+      setCloudSyncing(true);
+      try {
+        const cloud = await loadCloudWorkspace(user);
+        const serverSavedMs = currentSummary.configSavedAt ? Date.parse(currentSummary.configSavedAt) : 0;
+        const cloudSavedMs = cloud.configSavedAt ? Date.parse(cloud.configSavedAt) : 0;
+
+        if (
+          cloud.engineConfig &&
+          cloud.userCustomized &&
+          (!currentSummary.configUserCustomized || cloudSavedMs > serverSavedMs)
+        ) {
+          const updated = await recalibrateEngine(
+            cloud.engineConfig,
+            'Restauration des paramètres depuis Cloud Firestore',
+          );
+          setSummary(updated);
+          saveLocalEngineConfig(
+            cloud.engineConfig,
+            cloud.configSavedAt || new Date().toISOString(),
+            true,
+          );
+        } else {
+          await saveEngineSettingsToCloud(
+            user,
+            currentSummary.config,
+            currentSummary.configSavedAt || new Date().toISOString(),
+            Boolean(currentSummary.configUserCustomized),
+          );
+        }
+
+        const sim = await fetchSimulationBets(false);
+        const serverResetMs = sim.lastResetAt ? Date.parse(sim.lastResetAt) : 0;
+        const cloudResetMs = cloud.lastSimResetAt ? Date.parse(cloud.lastSimResetAt) : 0;
+        const effectiveResetMs = Math.max(serverResetMs, cloudResetMs);
+        const effectiveResetIso =
+          effectiveResetMs > 0 ? new Date(effectiveResetMs).toISOString() : null;
+
+        const serverIds = new Set(sim.bets.map((b) => b.id));
+        const missingOnServer = cloud.bets.filter(
+          (b) => !serverIds.has(b.id) && (effectiveResetMs === 0 || Date.parse(b.createdAt) > effectiveResetMs),
+        );
+
+        let mergedBets = sim.bets;
+        if (missingOnServer.length > 0) {
+          const restored = await restoreSimulationBets([...sim.bets, ...missingOnServer]);
+          mergedBets = restored.bets;
+          saveLocalSimulationBets(mergedBets);
+        }
+
+        await syncSimulationBetsToCloud(user, mergedBets, effectiveResetIso);
+        setLastCloudSyncAt(new Date().toISOString());
+        setSyncVersion((v) => v + 1);
+        if (notify) {
+          showToast('Données synchronisées avec Cloud Firestore.');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erreur de synchronisation Cloud Firestore.';
+        if (notify) {
+          showToast(msg);
+        }
+      } finally {
+        setCloudSyncing(false);
+      }
+    },
+    [showToast],
+  );
+
+  const handleConnectFirestore = useCallback(async () => {
+    try {
+      setCloudSyncing(true);
+      const user = await signInWithGoogleCloud();
+      cloudInitializedUidRef.current = user.uid;
+      await syncWithCloudWorkspace(user, true);
+    } catch (err) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: string }).code) : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        showToast('Connexion Google annulée.');
+      } else {
+        showToast(err instanceof Error ? err.message : 'Connexion Google impossible.');
+      }
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, [showToast, syncWithCloudWorkspace]);
+
+  const handleDisconnectFirestore = useCallback(async () => {
+    try {
+      await signOutFromGoogleCloud();
+      cloudInitializedUidRef.current = null;
+      setLastCloudSyncAt(null);
+      showToast('Session Cloud Firestore déconnectée.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur lors de la déconnexion Cloud.');
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (authPhase !== 'authenticated' || !firebaseAuthReady || !firebaseUser || !summary) return;
+    if (cloudInitializedUidRef.current === firebaseUser.uid) return;
+    cloudInitializedUidRef.current = firebaseUser.uid;
+    void syncWithCloudWorkspace(firebaseUser, false);
+  }, [authPhase, firebaseAuthReady, firebaseUser, summary !== null, syncWithCloudWorkspace]);
+
+  useEffect(() => {
+    if (authPhase !== 'authenticated' || !firebaseAuthReady || !firebaseUser) return;
+    return onSimulationMutation((ev) => {
+      void (async () => {
+        try {
+          if (ev.type === 'SYNC_BETS') {
+            await syncSimulationBetsToCloud(firebaseUser, ev.bets, ev.lastResetAt);
+          } else if (ev.type === 'UPSERT_BETS') {
+            await syncSimulationBetsToCloud(firebaseUser, ev.bets);
+          } else if (ev.type === 'DELETE_BET') {
+            await deleteSimulationBetFromCloud(firebaseUser, ev.betId);
+          } else if (ev.type === 'CLEAR_PENDING') {
+            await clearPendingBetsFromCloud(firebaseUser, []);
+          } else if (ev.type === 'RESET_PORTFOLIO') {
+            await resetSimulationPortfolioInCloud(firebaseUser, ev.resetAt);
+          }
+          setLastCloudSyncAt(new Date().toISOString());
+        } catch (err) {
+          console.error('Firestore mutation sync error:', err);
+        }
+      })();
+    });
+  }, [authPhase, firebaseAuthReady, firebaseUser]);
 
   const handleGlobalPmuSync = useCallback(
     async (silent = false) => {
@@ -133,6 +366,7 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (authPhase !== 'authenticated') return;
     let active = true;
     const poll = async () => {
       try {
@@ -236,33 +470,58 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [authPhase]);
 
   // Automatic app-wide update every 5 minutes
   useEffect(() => {
-    if (!summary) return;
+    if (authPhase !== 'authenticated' || !summary) return;
     const id = setInterval(() => {
       void handleGlobalPmuSync(true);
     }, 5 * 60 * 1000);
     return () => clearInterval(id);
-  }, [summary !== null, handleGlobalPmuSync]);
+  }, [authPhase, summary !== null, handleGlobalPmuSync]);
 
-  const handleEngineConfigDraftSaved = useCallback((cfg: EngineConfig) => {
-    const ts = saveLocalEngineConfig(cfg, new Date().toISOString(), true);
-    setSummary((prev) =>
-      prev
-        ? {
-            ...prev,
-            config: { ...cfg },
-            configPersisted: true,
-            configUserCustomized: true,
-            configSavedAt: ts,
-          }
-        : prev,
-    );
-  }, []);
+  const handleEngineConfigDraftSaved = useCallback(
+    (cfg: EngineConfig, nextSummary?: TrackRecordSummary | null) => {
+      const ts = saveLocalEngineConfig(cfg, new Date().toISOString(), true);
+      if (nextSummary) {
+        setSummary(nextSummary);
+      } else {
+        setSummary((prev) =>
+          prev
+            ? {
+                ...prev,
+                config: { ...cfg },
+                configPersisted: true,
+                configUserCustomized: true,
+                configSavedAt: ts,
+              }
+            : prev,
+        );
+      }
+      if (firebaseUser) {
+        void saveEngineSettingsToCloud(firebaseUser, cfg, ts, true)
+          .then(() => setLastCloudSyncAt(new Date().toISOString()))
+          .catch((err) => console.error('Firestore engine settings sync error:', err));
+      }
+      setSyncVersion((v) => v + 1);
+    },
+    [firebaseUser],
+  );
 
   const currentNav = NAV_ITEMS.find((n) => n.key === activeTab) || NAV_ITEMS[0];
+
+  if (authPhase !== 'authenticated') {
+    return (
+      <AuthGateView
+        mode={authPhase}
+        managedByEnv={managedByEnv}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -270,7 +529,7 @@ export default function App() {
       <aside className="hidden lg:flex lg:flex-col lg:w-60 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 sticky top-0 h-screen">
         <div className="h-14 px-5 flex items-center border-b border-slate-200 dark:border-slate-800">
           <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-            TurfProb RV
+            Prob QG
           </span>
         </div>
 
@@ -300,9 +559,15 @@ export default function App() {
           {summary && (
             <div className="font-mono-num space-y-1">
               <div className="flex justify-between">
-                <span>Base historique</span>
+                <span>Partants intégrés</span>
                 <span className="text-slate-900 dark:text-slate-100 font-medium">
                   {fmtInt(summary.datasetStats.totalRunners)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span>Courses terminées</span>
+                <span className="text-slate-900 dark:text-slate-100 font-medium">
+                  {fmtInt(summary.datasetStats.finishedRaces)} / {fmtInt(summary.datasetStats.totalRaces)}
                 </span>
               </div>
               <div className="flex justify-between">
@@ -319,14 +584,92 @@ export default function App() {
               </div>
             </div>
           )}
-          <button
-            type="button"
-            onClick={() => setDarkMode((d) => !d)}
-            className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-          >
-            {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-            <span>{darkMode ? 'Mode clair' : 'Mode sombre'}</span>
-          </button>
+          <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-500 dark:text-slate-400">Cloud</span>
+              <span className="font-mono-num text-[11px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                {!firebaseAuthReady
+                  ? 'Initialisation…'
+                  : firebaseUser
+                    ? firebaseUser.email || firebaseUser.displayName || 'Connecté'
+                    : 'Local uniquement'}
+              </span>
+            </div>
+            {firebaseAuthReady &&
+              (firebaseUser ? (
+                <div className="space-y-1.5">
+                  {lastCloudSyncAt && (
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      Sync {fmtLastSync(lastCloudSyncAt)}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={cloudSyncing}
+                      onClick={() => void syncWithCloudWorkspace(firebaseUser, true)}
+                      className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 shrink-0 ${cloudSyncing ? 'animate-spin' : ''}`} />
+                      <span>Sync</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDisconnectFirestore()}
+                      className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <CloudOff className="w-3 h-3 shrink-0" />
+                      <span>Quitter</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={cloudSyncing}
+                  onClick={() => void handleConnectFirestore()}
+                  className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-md border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-950/70 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                  <span>{cloudSyncing ? 'Connexion…' : 'Activer Sync Cloud'}</span>
+                </button>
+              ))}
+          </div>
+
+          <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-500 dark:text-slate-400">Session</span>
+              <span className="font-mono-num font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {authUser}
+              </span>
+            </div>
+            {!managedByEnv && (
+              <button
+                type="button"
+                onClick={() => setManageAccountsOpen(true)}
+                className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                <span>Gérer les 2 accès</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 dark:hover:bg-rose-950/30 dark:hover:text-rose-300 dark:hover:border-rose-800 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span>Se déconnecter</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-3.5 h-3.5 shrink-0" /> : <Moon className="w-3.5 h-3.5 shrink-0" />}
+              <span>{darkMode ? 'Mode clair' : 'Mode sombre'}</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -340,7 +683,7 @@ export default function App() {
           />
           <div className="relative w-64 max-w-[80vw] bg-white dark:bg-slate-900 h-full flex flex-col border-r border-slate-200 dark:border-slate-800 z-10">
             <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
-              <span className="font-display text-base font-bold text-slate-900 dark:text-slate-100">TurfProb RV</span>
+              <span className="font-display text-base font-bold text-slate-900 dark:text-slate-100">Prob QG</span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -374,13 +717,68 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="p-3 border-t border-slate-200 dark:border-slate-800">
+            <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+              {firebaseAuthReady &&
+                (firebaseUser ? (
+                  <button
+                    type="button"
+                    disabled={cloudSyncing}
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      void syncWithCloudWorkspace(firebaseUser, true);
+                    }}
+                    className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${cloudSyncing ? 'animate-spin' : ''}`} />
+                    <span>Synchroniser Firestore</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={cloudSyncing}
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      void handleConnectFirestore();
+                    }}
+                    className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs rounded-md border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300 whitespace-nowrap"
+                  >
+                    <Cloud className="w-3.5 h-3.5 shrink-0" />
+                    <span>Activer Sync Cloud</span>
+                  </button>
+                ))}
+              <div className="flex items-center justify-between px-1 text-slate-500 dark:text-slate-400">
+                <span>Session</span>
+                <span className="font-mono-num font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {authUser}
+                </span>
+              </div>
+              {!managedByEnv && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setManageAccountsOpen(true);
+                  }}
+                  className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 whitespace-nowrap"
+                >
+                  <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                  <span>Gérer les 2 accès</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 text-rose-700 dark:text-rose-300 whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span>Se déconnecter</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setDarkMode((d) => !d)}
-                className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700"
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 whitespace-nowrap"
               >
-                {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                {darkMode ? <Sun className="w-3.5 h-3.5 shrink-0" /> : <Moon className="w-3.5 h-3.5 shrink-0" />}
                 <span>{darkMode ? 'Mode clair' : 'Mode sombre'}</span>
               </button>
             </div>
@@ -402,7 +800,7 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400 truncate">
-              <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">TurfProb RV</span>
+              <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">Prob QG</span>
               <span aria-hidden="true">/</span>
               <span className="truncate">{currentNav.label}</span>
             </div>
@@ -427,7 +825,7 @@ export default function App() {
             <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 p-10 text-center space-y-3">
               <p className="text-base font-semibold text-slate-900 dark:text-slate-100">{bootMessage}</p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Chargement de l’historique PMU complet (7 076 courses · 91 454 partants) et validation Walk-Forward
+                Chargement de l’historique PMU complet, fusion des arrivées définitives et validation Walk-Forward
                 stricte…
               </p>
               <div className="w-48 h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full mx-auto overflow-hidden">
@@ -483,6 +881,8 @@ export default function App() {
                   lastSyncedAt={lastSyncedAt}
                   isSyncingPmu={isSyncingPmu}
                   syncVersion={syncVersion}
+                  engineConfig={summary.config}
+                  onEngineConfigUpdated={handleEngineConfigDraftSaved}
                 />
               )}
               {activeTab === 'sql' && <SqlSchemaView />}
@@ -490,6 +890,17 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <ManageAccountsModal
+        open={manageAccountsOpen}
+        existingUsernames={authUsernames}
+        onClose={() => setManageAccountsOpen(false)}
+        onUpdated={(next) => {
+          setAuthUser(next.username);
+          if (next.usernames) setAuthUsernames(next.usernames);
+          showToast('Les 2 identifiants et mots de passe Prob QG ont été mis à jour.');
+        }}
+      />
 
       {/* Transient Feedback Toast */}
       {toast && (

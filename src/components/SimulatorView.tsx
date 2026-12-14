@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   BetFormat,
+  EngineConfig,
   MultiBetScenario,
   RaceDetail,
   RaceFiltersState,
@@ -23,6 +24,7 @@ import type {
   RunnerPrediction,
   SimulationBet,
   SimulationEquityPoint,
+  TrackRecordSummary,
 } from '../types/turf';
 import {
   appendLocalSimulationBet,
@@ -45,6 +47,7 @@ import {
   placeSimulationBet,
   resetSimulationPortfolio,
   restoreSimulationBets,
+  saveEngineConfig,
   saveLocalSimulationBets,
   type SimulationBetsResponse,
 } from '../lib/api';
@@ -344,6 +347,8 @@ interface SimulatorViewProps {
   lastSyncedAt: string | null;
   isSyncingPmu: boolean;
   syncVersion: number;
+  engineConfig?: EngineConfig;
+  onEngineConfigUpdated?: (cfg: EngineConfig, nextSummary?: TrackRecordSummary | null) => void;
 }
 
 export function SimulatorView({
@@ -353,6 +358,8 @@ export function SimulatorView({
   lastSyncedAt,
   isSyncingPmu,
   syncVersion,
+  engineConfig,
+  onEngineConfigUpdated,
 }: SimulatorViewProps) {
   const [simData, setSimData] = useState<SimulationBetsResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -366,6 +373,7 @@ export function SimulatorView({
   const [todayAllRaces, setTodayAllRaces] = useState<RaceSummary[]>([]);
   const [raceFilter, setRaceFilter] = useState<'TODAY' | 'OPEN' | 'TICKETS' | 'HISTORY'>('TODAY');
   const [selectedRaceId, setSelectedRaceId] = useState<number | null>(null);
+  const [pinnedRaceId, setPinnedRaceId] = useState<number | null>(null);
   const [raceDetail, setRaceDetail] = useState<RaceDetail | null>(null);
   const [recommendedRaceDetails, setRecommendedRaceDetails] = useState<RaceDetail[]>([]);
 
@@ -376,8 +384,11 @@ export function SimulatorView({
   const [recFeedback, setRecFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [placingRecRaceId, setPlacingRecRaceId] = useState<number | null>(null);
   const [placingAllRec, setPlacingAllRec] = useState(false);
+  const [togglingAutoBet, setTogglingAutoBet] = useState(false);
   const [raceScenarios, setRaceScenarios] = useState<MultiBetScenario[]>([]);
+  const [loadingScenarios, setLoadingScenarios] = useState(false);
   const [placingScenarioId, setPlacingScenarioId] = useState<string | null>(null);
+  const scenariosSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [sortKey, setSortKey] = useState<SortKey>('createdAt');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
@@ -526,21 +537,25 @@ export function SimulatorView({
             ? [...allRes.items].sort((a, b) => (Date.parse(b.startTime) || 0) - (Date.parse(a.startTime) || 0))
             : [...allRes.items].sort(compareUpcomingFirst);
 
+        const todayPool = todayAllRes ? todayAllRes.items : allRes.items;
         setRaces(chronoSortedItems);
-        setTodayAllRaces(todayAllRes ? todayAllRes.items : allRes.items);
+        setTodayAllRaces(todayPool);
         if (allRes.lastSyncedAt) setServerLastSyncedAt(allRes.lastSyncedAt);
-        if (chronoSortedItems.length > 0) {
+        if (chronoSortedItems.length > 0 || (scope !== 'HISTORY' && todayPool.length > 0)) {
           const now = Date.now();
           setSelectedRaceId((prev) => {
-            if (prev && chronoSortedItems.some((r) => r.raceId === prev)) return prev;
-            const bettableWithTicket = chronoSortedItems.find(
+            if (prev && (chronoSortedItems.some((r) => r.raceId === prev) || (scope !== 'HISTORY' && todayPool.some((r) => r.raceId === prev)))) {
+              return prev;
+            }
+            const source = chronoSortedItems.length > 0 ? chronoSortedItems : todayPool;
+            const bettableWithTicket = source.find(
               (r) => r.recommendedTicketsCount > 0 && getRaceBettingStatus(r, now).allowed,
             );
-            const firstBettable = chronoSortedItems.find((r) => getRaceBettingStatus(r, now).allowed);
-            const openWithTicket = chronoSortedItems.find((r) => !r.isFinished && r.recommendedTicketsCount > 0);
-            const firstOpen = chronoSortedItems.find((r) => !r.isFinished);
-            const anyWithTicket = chronoSortedItems.find((r) => r.recommendedTicketsCount > 0);
-            return (bettableWithTicket || firstBettable || openWithTicket || firstOpen || anyWithTicket || chronoSortedItems[0]).raceId;
+            const firstBettable = source.find((r) => getRaceBettingStatus(r, now).allowed);
+            const openWithTicket = source.find((r) => !r.isFinished && r.recommendedTicketsCount > 0);
+            const firstOpen = source.find((r) => !r.isFinished);
+            const anyWithTicket = source.find((r) => r.recommendedTicketsCount > 0);
+            return (bettableWithTicket || firstBettable || openWithTicket || firstOpen || anyWithTicket || source[0]).raceId;
           });
         } else {
           setSelectedRaceId(null);
@@ -580,6 +595,7 @@ export function SimulatorView({
       prevSelectedRaceIdRef.current = null;
       setRaceDetail(null);
       setRaceScenarios([]);
+      setLoadingScenarios(false);
       return;
     }
     let active = true;
@@ -588,7 +604,9 @@ export function SimulatorView({
     if (isDifferentRace) {
       setSelectedNums([]);
       setFeedback(null);
+      setRaceScenarios([]);
     }
+    setLoadingScenarios(true);
     fetchRaceDetail(selectedRaceId, true)
       .then((d) => {
         if (!active) return;
@@ -603,6 +621,9 @@ export function SimulatorView({
       })
       .catch(() => {
         if (active) setRaceScenarios([]);
+      })
+      .finally(() => {
+        if (active) setLoadingScenarios(false);
       });
     return () => {
       active = false;
@@ -617,7 +638,7 @@ export function SimulatorView({
           .then((d) => setRaceDetail((prev) => (prev && prev.raceId !== selectedRaceId ? prev : applyClientProbDelta(d))))
           .catch(() => null);
       }
-    }, 30_000);
+    }, 15_000);
     return () => clearInterval(id);
   }, [loadAll, raceFilter, selectedRaceId, applyClientProbDelta]);
 
@@ -633,11 +654,16 @@ export function SimulatorView({
         : raceFilter === 'TICKETS'
           ? races.filter((r) => r.recommendedTicketsCount > 0)
           : races;
-    if (raceFilter === 'HISTORY') {
-      return [...base].sort((a, b) => (Date.parse(b.startTime) || 0) - (Date.parse(a.startTime) || 0));
+    const withPinned = [...base];
+    if (pinnedRaceId && raceFilter !== 'HISTORY' && !withPinned.some((r) => r.raceId === pinnedRaceId)) {
+      const pinned = todayAllRaces.find((r) => r.raceId === pinnedRaceId);
+      if (pinned) withPinned.push(pinned);
     }
-    return [...base].sort(compareUpcomingFirst);
-  }, [races, raceFilter]);
+    if (raceFilter === 'HISTORY') {
+      return withPinned.sort((a, b) => (Date.parse(b.startTime) || 0) - (Date.parse(a.startTime) || 0));
+    }
+    return withPinned.sort(compareUpcomingFirst);
+  }, [races, todayAllRaces, pinnedRaceId, raceFilter]);
 
   useEffect(() => {
     if (filteredRaces.length === 0) {
@@ -1061,6 +1087,38 @@ export function SimulatorView({
     }
   };
 
+  const autoBetEnabled = simData?.autoBetting?.enabled ?? (engineConfig?.autoValidatePreStart !== false);
+  const autoBetLeadSec = simData?.autoBetting?.leadSeconds ?? (engineConfig?.autoValidateLeadSeconds ?? 60);
+  const autoPlacedTodayCount = simData?.autoBetting?.autoPlacedTodayCount ?? 0;
+
+  const handleToggleAutoValidate = async (enabled: boolean) => {
+    if (!engineConfig) return;
+    setTogglingAutoBet(true);
+    setRecFeedback(null);
+    try {
+      const res = await saveEngineConfig({
+        ...engineConfig,
+        autoValidatePreStart: enabled,
+        autoValidateLeadSeconds: engineConfig.autoValidateLeadSeconds ?? 60,
+      });
+      onEngineConfigUpdated?.(res.config, res.summary ?? null);
+      await loadAll();
+      setRecFeedback({
+        type: 'ok',
+        text: enabled
+          ? `Validation automatique activée : les paris recommandés seront validés côté serveur à moins de ${res.config.autoValidateLeadSeconds ?? 60} s du départ, même si la page est fermée.`
+          : 'Validation automatique à < 1 min du départ désactivée (validation manuelle uniquement).',
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de modifier le mode de validation automatique.',
+      });
+    } finally {
+      setTogglingAutoBet(false);
+    }
+  };
+
   const handleDeleteBet = async (id: string) => {
     betMutationSeqRef.current++;
     deletedBetIdsRef.current.add(id);
@@ -1459,7 +1517,7 @@ export function SimulatorView({
               Prochaines courses à venir (3 prochains départs PMU+)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Informations indicatives sur les 3 prochaines courses du programme · Cliquez pour ouvrir dans le ticket.
+              Informations indicatives sur les 3 prochaines courses du programme · Cliquez pour ouvrir dans le ticket et les scénarios multi-paris.
             </p>
           </div>
           <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400 shrink-0">
@@ -1481,12 +1539,14 @@ export function SimulatorView({
                   key={r.raceId}
                   type="button"
                   onClick={() => {
+                    setRaceFilter('TODAY');
+                    setPinnedRaceId(r.raceId);
                     setSelectedRaceId(r.raceId);
                     setSelectedNums([]);
                     setFeedback(null);
                   }}
                   className={`text-left p-5 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer flex flex-col justify-between gap-3 ${
-                    isSelected ? 'bg-emerald-50/40 dark:bg-emerald-950/20' : ''
+                    isSelected ? 'bg-emerald-50/50 dark:bg-emerald-950/30 ring-1 ring-inset ring-emerald-600/50 dark:ring-emerald-500/50' : ''
                   }`}
                 >
                   <div className="space-y-2">
@@ -1561,7 +1621,7 @@ export function SimulatorView({
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Paris recommandés par TurfProb (Validation directe par course)
+              Paris recommandés par Prob QG (Validation directe par course)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Sélections du jour filtrées à espérance positive (EV +) et strictement conformes aux règles PMU.
@@ -1593,6 +1653,24 @@ export function SimulatorView({
               </button>
             )}
           </div>
+        </div>
+
+        <div className="px-6 py-2.5 bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <label className="inline-flex items-center gap-2.5 font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              disabled={togglingAutoBet || !engineConfig}
+              checked={autoBetEnabled}
+              onChange={(e) => void handleToggleAutoValidate(e.target.checked)}
+              className="w-4 h-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+            />
+            <span>Validation auto des paris recommandés à &lt; {autoBetLeadSec} s du départ</span>
+          </label>
+          <span className="font-mono-num text-[11px] text-slate-600 dark:text-slate-400">
+            {autoBetEnabled
+              ? `Actif côté serveur (T-${autoBetLeadSec}s à T-2s, même page fermée)${autoPlacedTodayCount > 0 ? ` · ${autoPlacedTodayCount} validé${autoPlacedTodayCount > 1 ? 's' : ''} auto aujourd’hui` : ''}`
+              : 'Désactivé · Validation manuelle uniquement'}
+          </span>
         </div>
 
         {recFeedback && (
@@ -1628,6 +1706,8 @@ export function SimulatorView({
                       <button
                         type="button"
                         onClick={() => {
+                          setRaceFilter('TODAY');
+                          setPinnedRaceId(race.raceId);
                           setSelectedRaceId(race.raceId);
                           setSelectedNums([]);
                           setFeedback(null);
@@ -1747,7 +1827,7 @@ export function SimulatorView({
                 1. Choisir une course et vos chevaux
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Cotes PMU comparées aux probabilités calibrées TurfProb. Cliquez sur un en-tête pour trier les colonnes.
+                Cotes PMU comparées aux probabilités calibrées Prob QG. Cliquez sur un en-tête pour trier les colonnes.
               </p>
             </div>
 
@@ -1764,7 +1844,10 @@ export function SimulatorView({
                   <button
                     key={k}
                     type="button"
-                    onClick={() => setRaceFilter(k)}
+                    onClick={() => {
+                      if (k === 'HISTORY') setPinnedRaceId(null);
+                      setRaceFilter(k);
+                    }}
                     className={`px-2 py-1 rounded font-medium transition-colors cursor-pointer ${
                       raceFilter === k
                         ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -1781,7 +1864,9 @@ export function SimulatorView({
                   aria-label="Course pour la simulation"
                   value={selectedRaceId ?? ''}
                   onChange={(e) => {
-                    setSelectedRaceId(Number(e.target.value));
+                    const nextId = Number(e.target.value);
+                    setPinnedRaceId(nextId);
+                    setSelectedRaceId(nextId);
                     setSelectedNums([]);
                     setFeedback(null);
                   }}
@@ -2082,7 +2167,7 @@ export function SimulatorView({
                 onClick={handleLoadTurfProbTicket}
                 className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:text-emerald-800 underline cursor-pointer"
               >
-                {raceBettingStatus.allowed ? 'Ticket TurfProb' : 'Ticket TurfProb (info)'}
+                {raceBettingStatus.allowed ? 'Ticket Prob QG' : 'Ticket Prob QG (info)'}
               </button>
             )}
           </div>
@@ -2349,74 +2434,90 @@ export function SimulatorView({
       </div>
 
       {/* 1-Click Multi-Bet Scenarios for Selected Race */}
-      {raceDetail && raceScenarios.length > 0 && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+      {raceDetail && (
+        <div
+          ref={scenariosSectionRef}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
+        >
           <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 <Layers className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                Scénarios Multi-Paris &amp; Dutching sur {raceDetail.raceKey} {raceDetail.hippodrome} (1 clic)
+                Scénarios Multi-Paris &amp; Dutching sur R{raceDetail.reunionNum}C{raceDetail.courseNum}{' '}
+                {raceDetail.hippodrome} (1 clic)
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Mises automatiquement proportionnées à votre solde disponible ({wallet.availableBalance.toFixed(2)} €) si
-                le scénario dépasse votre réserve.
+                {raceDetail.title} · Départ {fmtTimeShort(raceDetail.startTime)} · Mises proportionnées à votre solde disponible ({wallet.availableBalance.toFixed(2)} €).
               </p>
             </div>
             <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400 shrink-0">
-              {raceScenarios.length} scénario{raceScenarios.length > 1 ? 's' : ''} optimisé
-              {raceScenarios.length > 1 ? 's' : ''}
+              {loadingScenarios
+                ? 'Calcul des scénarios...'
+                : `${raceScenarios.length} scénario${raceScenarios.length > 1 ? 's' : ''} optimisé${raceScenarios.length > 1 ? 's' : ''}`}
             </span>
           </div>
-          <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
-            {raceScenarios.map((sc) => {
-              const busy = placingScenarioId === sc.id || submitting;
-              return (
-                <div key={sc.id} className="p-5 flex flex-col justify-between gap-3 border-b lg:border-b-0 border-slate-100 dark:border-slate-800">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {sc.title}
-                      </span>
-                      <span className="text-xs font-mono-num font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
-                        P(≥1 gain) {(sc.hitAnyProb * 100).toFixed(1)} % · ROI {sc.expectedRoiPct >= 0 ? '+' : ''}
-                        {sc.expectedRoiPct.toFixed(1)} %
-                      </span>
+          {loadingScenarios ? (
+            <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
+              Calcul Monte-Carlo Plackett-Luce des scénarios multi-paris pour R{raceDetail.reunionNum}C
+              {raceDetail.courseNum} {raceDetail.hippodrome}...
+            </div>
+          ) : raceScenarios.length === 0 ? (
+            <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
+              Aucun scénario combiné ne dépasse le seuil de probabilité configuré pour R{raceDetail.reunionNum}C
+              {raceDetail.courseNum} {raceDetail.hippodrome} ({effectiveRunnersCount} partants).
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+              {raceScenarios.map((sc) => {
+                const busy = placingScenarioId === sc.id || submitting;
+                return (
+                  <div key={sc.id} className="p-5 flex flex-col justify-between gap-3 border-b lg:border-b-0 border-slate-100 dark:border-slate-800">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {sc.title}
+                        </span>
+                        <span className="text-xs font-mono-num font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+                          P(≥1 gain) {(sc.hitAnyProb * 100).toFixed(1)} % · ROI {sc.expectedRoiPct >= 0 ? '+' : ''}
+                          {sc.expectedRoiPct.toFixed(1)} %
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">{sc.subtitle}</p>
+                      <div className="text-xs font-mono-num text-slate-700 dark:text-slate-300 space-y-0.5 pt-1">
+                        {sc.legs.map((l, idx) => (
+                          <div key={`${sc.id}-${idx}`} className="flex items-center justify-between gap-2">
+                            <span className="truncate">
+                              {FORMAT_LABELS[l.format] || l.format} ({l.selection.map((n) => `#${n}`).join('-')})
+                            </span>
+                            <span className="shrink-0 text-slate-600 dark:text-slate-400">
+                              {l.stake.toFixed(2)} € → {l.potentialPayout.toFixed(1)} €
+                            </span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">{sc.subtitle}</p>
-                    <div className="text-xs font-mono-num text-slate-700 dark:text-slate-300 space-y-0.5 pt-1">
-                      {sc.legs.map((l, idx) => (
-                        <div key={`${sc.id}-${idx}`} className="flex items-center justify-between gap-2">
-                          <span className="truncate">
-                            {FORMAT_LABELS[l.format] || l.format} ({l.selection.map((n) => `#${n}`).join('-')})
-                          </span>
-                          <span className="shrink-0 text-slate-600 dark:text-slate-400">
-                            {l.stake.toFixed(2)} € → {l.potentialPayout.toFixed(1)} €
-                          </span>
-                        </div>
-                      ))}
+                    <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+                        P(Net ≥ 0) {(sc.breakEvenProb * 100).toFixed(0)} % · Total {sc.totalStake.toFixed(0)} €
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!raceBettingStatus.allowed || busy || wallet.availableBalance < 2}
+                        onClick={() => void handleSimulateRaceScenario(sc)}
+                        className="px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-600 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        {placingScenarioId === sc.id
+                          ? 'Envoi...'
+                          : raceBettingStatus.allowed
+                            ? 'Simuler ce scénario'
+                            : 'Mises fermées'}
+                      </button>
                     </div>
                   </div>
-                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
-                      P(Net ≥ 0) {(sc.breakEvenProb * 100).toFixed(0)} % · Total {sc.totalStake.toFixed(0)} €
-                    </span>
-                    <button
-                      type="button"
-                      disabled={!raceBettingStatus.allowed || busy || wallet.availableBalance < 2}
-                      onClick={() => void handleSimulateRaceScenario(sc)}
-                      className="px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-600 rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      {placingScenarioId === sc.id
-                        ? 'Envoi...'
-                        : raceBettingStatus.allowed
-                          ? 'Simuler ce scénario'
-                          : 'Mises fermées'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -2573,7 +2674,7 @@ export function SimulatorView({
                   </th>
                   <th
                     className="py-2.5 px-2.5 text-center whitespace-nowrap"
-                    title="M = pari placé hors recommandation TurfProb (vert si gagnant, rouge si perdant)"
+                    title="M = pari placé hors recommandation Prob QG (vert si gagnant, rouge si perdant)"
                   >
                     Hors rec.
                   </th>
@@ -2603,6 +2704,11 @@ export function SimulatorView({
                         <span title={rule?.tooltip} className="cursor-help">
                           {rule?.label ?? b.betFormat}
                         </span>
+                        {b.autoPlaced && (
+                          <div className="text-[10px] font-mono-num text-teal-700 dark:text-teal-400 font-medium">
+                            Auto T-1m
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 font-mono-num text-slate-900 dark:text-slate-100">
                         {b.selectionLabel}
@@ -2647,10 +2753,10 @@ export function SimulatorView({
                           <span
                             title={
                               b.status === 'WON'
-                                ? 'Pari hors recommandation TurfProb (gagnant)'
+                                ? 'Pari hors recommandation Prob QG (gagnant)'
                                 : b.status === 'LOST'
-                                  ? 'Pari hors recommandation TurfProb (perdant)'
-                                  : 'Pari hors recommandation TurfProb (en attente)'
+                                  ? 'Pari hors recommandation Prob QG (perdant)'
+                                  : 'Pari hors recommandation Prob QG (en attente)'
                             }
                             className={`font-mono-num font-bold ${
                               b.status === 'WON'

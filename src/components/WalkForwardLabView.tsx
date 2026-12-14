@@ -17,7 +17,7 @@ import {
 
 interface WalkForwardLabViewProps {
   summary: TrackRecordSummary;
-  onConfigDraftSaved: (cfg: EngineConfig) => void;
+  onConfigDraftSaved: (cfg: EngineConfig, nextSummary?: TrackRecordSummary | null) => void;
   onNotify?: (message: string) => void;
   onSummaryUpdated: (next: TrackRecordSummary, message: string) => void;
 }
@@ -93,7 +93,7 @@ export function WalkForwardLabView({
               const ts = res.configSavedAt ?? localTs;
               saveLocalEngineConfig(res.config, ts, true);
               setSavedAt(ts);
-              onConfigDraftSavedRef.current(res.config);
+              onConfigDraftSavedRef.current(res.config, res.summary);
             }
           })
           .catch(() => {
@@ -160,8 +160,8 @@ export function WalkForwardLabView({
         const ts = res.configSavedAt ?? localTs;
         saveLocalEngineConfig(res.config, ts, true);
         setSavedAt(ts);
-        onConfigDraftSaved(res.config);
-        onNotify?.('Réglages du moteur Walk-Forward sauvegardés durablement.');
+        onConfigDraftSaved(res.config, res.summary);
+        onNotify?.('Réglages du moteur Walk-Forward sauvegardés et appliqués aux courses du jour.');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Échec de la sauvegarde des réglages');
@@ -189,7 +189,7 @@ export function WalkForwardLabView({
       setNote('');
       onSummaryUpdated(
         next,
-        `Walk-Forward recalculé et enregistré (${fmtInt(next.datasetStats.totalRunners)} partants) · ROI ${fmtPct(next.headline.v2CalRoiPct, true)}`,
+        `Walk-Forward recalculé et enregistré (${fmtInt(next.datasetStats.totalRunners)} partants · ${fmtInt(next.datasetStats.finishedRaces)} courses intégrées) · ROI ${fmtPct(next.headline.v2CalRoiPct, true)}`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Échec du recalcul Walk-Forward');
@@ -231,7 +231,7 @@ export function WalkForwardLabView({
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
             Chaque recalcul réentraîne les 8 modèles séparés (4 disciplines × Gagnant/Placé) jour après jour (J-1 → J)
-            sur l’intégralité des {fmtInt(summary.datasetStats.totalRunners)} partants
+            sur l’intégralité des {fmtInt(summary.datasetStats.totalRunners)} partants ({fmtInt(summary.datasetStats.finishedRaces)} courses terminées / {fmtInt(summary.datasetStats.totalRaces)} au total)
           </p>
         </div>
         <div className="flex flex-col items-end gap-1.5 shrink-0">
@@ -261,7 +261,9 @@ export function WalkForwardLabView({
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md disabled:opacity-50 whitespace-nowrap cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${running ? 'animate-spin' : ''}`} />
-              {running ? 'Recalcul sur 91 454 partants...' : 'Recalculer le Track-Record'}
+              {running
+                ? `Recalcul sur ${fmtInt(summary.datasetStats.totalRunners)} partants...`
+                : 'Recalculer le Track-Record'}
             </button>
           </div>
           {savedAt && (
@@ -399,10 +401,64 @@ export function WalkForwardLabView({
         {/* Kelly Sizing & EV Thresholds */}
         <section className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 p-6 space-y-5">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Seuils EV séparés & gestion de mise Kelly fractionné
+            Seuils EV séparés &amp; gestion de mise Kelly fractionné
           </h2>
 
           <div className="space-y-4">
+            <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                  Ouverture des paris recommandés Prob QG
+                </span>
+                <span className="font-mono-num font-semibold text-teal-800 dark:text-teal-300">
+                  {config.recommendationOpenness ?? 50} % ·{' '}
+                  {(config.recommendationOpenness ?? 50) <= 25
+                    ? 'Strict (Historique)'
+                    : (config.recommendationOpenness ?? 50) <= 65
+                      ? 'Équilibré Pro'
+                      : 'Ouvert (Haut Volume)'}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={config.recommendationOpenness ?? 50}
+                onChange={(e) =>
+                  updateConfig((p) => ({ ...p, recommendationOpenness: Number(e.target.value) }))
+                }
+                className="w-full accent-teal-700 cursor-pointer"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Pilote l’élasticité des seuils EV, la zone 2.1–3.2, l’arrondi mise base PMU et les tickets combinés.
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {(
+                    [
+                      [0, 'Strict'],
+                      [50, 'Équilibré'],
+                      [100, 'Ouvert'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => updateConfig((p) => ({ ...p, recommendationOpenness: val }))}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded border cursor-pointer transition-colors ${
+                        (config.recommendationOpenness ?? 50) === val
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             <div>
               <div className="flex justify-between text-xs mb-1">
                 <span className="font-medium text-slate-700 dark:text-slate-300">Fraction de Kelly (α)</span>
@@ -647,6 +703,23 @@ export function WalkForwardLabView({
                 type="checkbox"
                 checked={config.preferFlexi !== false}
                 onChange={(e) => updateConfig((p) => ({ ...p, preferFlexi: e.target.checked }))}
+                className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 cursor-pointer">
+              <div>
+                <span className="block text-xs font-medium text-slate-800 dark:text-slate-200">
+                  Validation automatique des paris recommandés à &lt; 1 min du départ
+                </span>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  Place automatiquement côté serveur les tickets recommandés entre 60 s et 2 s avant le départ
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={config.autoValidatePreStart !== false}
+                onChange={(e) => updateConfig((p) => ({ ...p, autoValidatePreStart: e.target.checked }))}
                 className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
               />
             </label>

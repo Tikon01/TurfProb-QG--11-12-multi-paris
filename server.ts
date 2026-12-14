@@ -19,6 +19,7 @@ import {
   getParisTodayDate,
   getPmuPool,
   mergeCachedPmuRacesIntoDataset,
+  recomputeDatasetMeta,
   setPmuPool,
   syncLiveOddsForRace,
   syncLiveOddsForTodayOpenRaces,
@@ -48,8 +49,20 @@ import {
   buildRaceScenarioBundle,
   computeCustomDutchingPlan,
 } from './server/engine/scenarioOptimizer.ts';
+import {
+  checkAuthRateLimit,
+  clearAuthFailures,
+  createSessionToken,
+  getAuthStatus,
+  recordAuthFailure,
+  revokeSessionToken,
+  setupInitialTwoAccounts,
+  updateClaimedTwoAccounts,
+  verifyCredentials,
+  verifySessionToken,
+} from './server/auth.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const SIM_BETS_PATH = path.join(DATA_DIR, 'simulation-bets.json');
 const ENGINE_CONFIG_PATH = path.join(DATA_DIR, 'engine-config.json');
@@ -64,10 +77,15 @@ let configUserCustomized = false;
 let configSavedAt: string | null = null;
 let simulationBets: SimulationBet[] = [];
 let lastSimResetAt: string | null = null;
+let autoTriggeredRaceKeys = new Set<string>();
+let lastAutoBetCheckedAt: string | null = null;
+let lastAutoBetPlacedAt: string | null = null;
+let isAutoBetTickRunning = false;
 let lastSyncedAt: string | null = null;
 let lastCalibratedParisDate = '';
 let activeSyncPromise: Promise<PmuSyncResult | null> | null = null;
 let activeLiveOddsPromise: Promise<void> | null = null;
+let pendingTrackRecordRecalibration = false;
 const lastRaceLiveFetchMs = new Map<number, number>();
 
 function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
@@ -81,6 +99,7 @@ function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
     Math.abs(cfg.minEvExotic - DEFAULT_ENGINE_CONFIG.minEvExotic) > 1e-6 ||
     Math.abs(cfg.maxStakePct - DEFAULT_ENGINE_CONFIG.maxStakePct) > 1e-6 ||
     Math.abs(cfg.bankroll - DEFAULT_ENGINE_CONFIG.bankroll) > 1e-6 ||
+    Math.abs((cfg.recommendationOpenness ?? DEFAULT_ENGINE_CONFIG.recommendationOpenness!) - DEFAULT_ENGINE_CONFIG.recommendationOpenness!) > 1e-6 ||
     (cfg.multiBetMode ?? DEFAULT_ENGINE_CONFIG.multiBetMode) !== DEFAULT_ENGINE_CONFIG.multiBetMode ||
     (cfg.dutchingMaxRunners ?? DEFAULT_ENGINE_CONFIG.dutchingMaxRunners) !== DEFAULT_ENGINE_CONFIG.dutchingMaxRunners ||
     (cfg.champReduitMaxAssoc ?? DEFAULT_ENGINE_CONFIG.champReduitMaxAssoc) !== DEFAULT_ENGINE_CONFIG.champReduitMaxAssoc ||
@@ -88,6 +107,8 @@ function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
     Math.abs((cfg.dailyBudgetPct ?? DEFAULT_ENGINE_CONFIG.dailyBudgetPct!) - DEFAULT_ENGINE_CONFIG.dailyBudgetPct!) > 1e-6 ||
     Math.abs((cfg.dailyStopLossPct ?? DEFAULT_ENGINE_CONFIG.dailyStopLossPct!) - DEFAULT_ENGINE_CONFIG.dailyStopLossPct!) > 1e-6 ||
     (cfg.preferFlexi ?? DEFAULT_ENGINE_CONFIG.preferFlexi) !== DEFAULT_ENGINE_CONFIG.preferFlexi ||
+    (cfg.autoValidatePreStart ?? DEFAULT_ENGINE_CONFIG.autoValidatePreStart) !== DEFAULT_ENGINE_CONFIG.autoValidatePreStart ||
+    (cfg.autoValidateLeadSeconds ?? DEFAULT_ENGINE_CONFIG.autoValidateLeadSeconds) !== DEFAULT_ENGINE_CONFIG.autoValidateLeadSeconds ||
     cfg.enabledFormats.length !== DEFAULT_ENGINE_CONFIG.enabledFormats.length ||
     cfg.enabledFormats.some((f) => !DEFAULT_ENGINE_CONFIG.enabledFormats.includes(f))
   );
@@ -99,8 +120,17 @@ function loadPersistedBets(): SimulationBet[] {
       const parsed = JSON.parse(fs.readFileSync(SIM_BETS_PATH, 'utf8'));
       if (Array.isArray(parsed)) return parsed;
       if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { bets?: unknown }).bets)) {
-        const wrapper = parsed as { bets: SimulationBet[]; lastResetAt?: string | null };
+        const wrapper = parsed as {
+          bets: SimulationBet[];
+          lastResetAt?: string | null;
+          autoTriggeredRaceKeys?: unknown;
+        };
         lastSimResetAt = typeof wrapper.lastResetAt === 'string' ? wrapper.lastResetAt : null;
+        if (Array.isArray(wrapper.autoTriggeredRaceKeys)) {
+          autoTriggeredRaceKeys = new Set(
+            wrapper.autoTriggeredRaceKeys.filter((k): k is string => typeof k === 'string' && k.length > 0),
+          );
+        }
         return wrapper.bets;
       }
     }
@@ -115,7 +145,15 @@ function savePersistedBets(): void {
     if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(
       SIM_BETS_PATH,
-      JSON.stringify({ bets: simulationBets, lastResetAt: lastSimResetAt }, null, 2),
+      JSON.stringify(
+        {
+          bets: simulationBets,
+          lastResetAt: lastSimResetAt,
+          autoTriggeredRaceKeys: Array.from(autoTriggeredRaceKeys).slice(-400),
+        },
+        null,
+        2,
+      ),
       'utf8',
     );
   } catch (err) {
@@ -271,17 +309,20 @@ async function syncPmuAndRecalibrate(
       const shouldRecalibrate =
         options.resetTodayOdds ||
         dayRolledOver ||
+        pendingTrackRecordRecalibration ||
         syncStats.newPastFinishes > 0 ||
+        syncStats.newlyFinishedToday > 0 ||
         syncStats.addedRaces > 0 ||
         syncStats.updatedRaces > 0;
 
       if (shouldRecalibrate && dataset && engineResult) {
         const note = dayRolledOver
           ? `Recalibration quotidienne automatique (${parisToday}) sur toutes les courses passées`
-          : `Synchronisation PMU (${syncStats.addedRaces} ajoutées, ${syncStats.updatedRaces} mises à jour, ${syncStats.newPastFinishes} passées finalisées)`;
+          : `Synchronisation PMU (${syncStats.addedRaces} ajoutées, ${syncStats.updatedRaces} mises à jour, ${syncStats.newPastFinishes + syncStats.newlyFinishedToday} arrivée(s) définitive(s))`;
         const prevLogs = engineResult.summary.calibrationLogs;
         engineResult = runWalkForwardEngine(dataset, currentConfig, prevLogs, note);
         lastCalibratedParisDate = parisToday;
+        pendingTrackRecordRecalibration = false;
         const settledCount = settlePendingBetsFromEngine();
         console.log(
           `[TurfProb RV] PMU Sync & Recalibration (${getPmuPool()}): +${syncStats.addedRaces} races, ${syncStats.updatedRaces} updated, ${settledCount} bets settled`,
@@ -317,8 +358,11 @@ async function refreshSingleRaceLiveIfNeeded(raceId: number): Promise<void> {
     const status = await syncLiveOddsForRace(raw, true);
     lastSyncedAt = new Date().toISOString();
     if (status.changed && engineResult) {
-      engineResult.rescoreTodayRace(raw);
+      recomputeDatasetMeta(dataset);
+      engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
+      engineResult.rescoreTodayRace(raw, currentConfig);
       if (status.newlyFinished) {
+        pendingTrackRecordRecalibration = true;
         settlePendingBetsFromEngine();
         void syncPmuAndRecalibrate({ force: true });
       }
@@ -335,13 +379,16 @@ async function refreshTodayOpenOddsBackground(): Promise<void> {
       const res = await syncLiveOddsForTodayOpenRaces(dataset!);
       lastSyncedAt = res.syncedAt;
       if (res.changedRaces.length > 0 && engineResult) {
+        recomputeDatasetMeta(dataset!);
+        engineResult.summary.datasetStats.totalRunners = dataset!.totalRunners;
         const now = Date.now();
         for (const race of res.changedRaces) {
           lastRaceLiveFetchMs.set(race.raceId, now);
-          engineResult.rescoreTodayRace(race);
+          engineResult.rescoreTodayRace(race, currentConfig);
         }
         settlePendingBetsFromEngine();
         if (res.newlyFinished > 0) {
+          pendingTrackRecordRecalibration = true;
           void syncPmuAndRecalibrate({ force: true });
         }
       }
@@ -352,6 +399,88 @@ async function refreshTodayOpenOddsBackground(): Promise<void> {
     }
   })();
   return activeLiveOddsPromise;
+}
+
+async function runAutoValidatePreStartTick(): Promise<void> {
+  if (!dataset || !engineResult || isAutoBetTickRunning) return;
+  if (currentConfig.autoValidatePreStart === false) return;
+
+  isAutoBetTickRunning = true;
+  try {
+    const nowMs = Date.now();
+    lastAutoBetCheckedAt = new Date(nowMs).toISOString();
+    const leadSec = Math.max(15, Math.min(180, currentConfig.autoValidateLeadSeconds ?? 60));
+    const leadMs = leadSec * 1000;
+
+    const candidates = engineResult.raceSummaries
+      .filter((r) => {
+        if (r.isFinished) return false;
+        if (autoTriggeredRaceKeys.has(r.raceKey)) return false;
+        const startMs = Date.parse(r.startTime);
+        if (!Number.isFinite(startMs)) return false;
+        const diffMs = startMs - nowMs;
+        return diffMs > 1_000 && diffMs <= leadMs;
+      })
+      .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+
+    if (candidates.length === 0) return;
+
+    let keysChanged = false;
+    for (const summary of candidates) {
+      const raw = engineResult.rawRaceById.get(summary.raceId);
+      if (!raw || raw.isFinished) {
+        autoTriggeredRaceKeys.add(summary.raceKey);
+        keysChanged = true;
+        continue;
+      }
+
+      try {
+        const status = await syncLiveOddsForRace(raw, true);
+        lastSyncedAt = new Date().toISOString();
+        lastRaceLiveFetchMs.set(raw.raceId, Date.now());
+        if (status.changed && engineResult) {
+          recomputeDatasetMeta(dataset);
+          engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
+        }
+      } catch {
+        // fallback to latest cached runner odds
+      }
+
+      const freshDetail = engineResult.rescoreTodayRace(raw, currentConfig);
+      if (freshDetail.isFinished) {
+        autoTriggeredRaceKeys.add(freshDetail.raceKey);
+        pendingTrackRecordRecalibration = true;
+        settlePendingBetsFromEngine();
+        keysChanged = true;
+        continue;
+      }
+
+      const bettingStatus = getRaceBettingStatus(freshDetail, Date.now());
+      autoTriggeredRaceKeys.add(freshDetail.raceKey);
+      keysChanged = true;
+
+      if (!bettingStatus.allowed) continue;
+
+      const placed = placeRecommendedTicketsForRaceInternal(freshDetail, {
+        autoPlaced: true,
+        allowPartialBudget: true,
+      });
+      if (placed.placedCount > 0) {
+        lastAutoBetPlacedAt = new Date().toISOString();
+        console.log(
+          `[TurfProb RV] Auto-validation T-${leadSec}s on ${freshDetail.raceKey} (${freshDetail.hippodrome}): ${placed.placedCount} ticket(s), ${placed.totalStakePlaced} €`,
+        );
+      }
+    }
+
+    if (keysChanged) {
+      savePersistedBets();
+    }
+  } catch (err) {
+    console.error('[TurfProb RV] Auto-validation tick error:', err instanceof Error ? err.message : err);
+  } finally {
+    isAutoBetTickRunning = false;
+  }
 }
 
 function bootEngine(): void {
@@ -378,8 +507,12 @@ function bootEngine(): void {
     settlePendingBetsFromEngine();
     isBooting = false;
 
-    // Immediate sync + fast live odds & predictions refresh every 30s + full recalibration sync every 5 minutes
-    setImmediate(() => void syncPmuAndRecalibrate({ force: true }));
+    // Immediate sync + fast pre-start T-1min auto-validation check (5s) + live odds (30s) + full recalibration sync (5m)
+    setImmediate(() => {
+      void runAutoValidatePreStartTick();
+      void syncPmuAndRecalibrate({ force: true }).then(() => void runAutoValidatePreStartTick());
+    });
+    setInterval(() => void runAutoValidatePreStartTick(), 5 * 1000);
     setInterval(() => void refreshTodayOpenOddsBackground(), 30 * 1000);
     setInterval(() => void syncPmuAndRecalibrate({ force: false }), 5 * 60 * 1000);
   } catch (err) {
@@ -434,6 +567,7 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
     bankroll: clamp(raw.bankroll, 100, 100000, currentConfig.bankroll),
     enabledFormats: validFormats.length > 0 ? validFormats : ['SIMPLE_GAGNANT', 'SIMPLE_PLACE'],
     pmuPool: validPool,
+    recommendationOpenness: Math.round(clamp(raw.recommendationOpenness, 0, 100, currentConfig.recommendationOpenness ?? 50)),
     multiBetMode: validMultiMode,
     dutchingMaxRunners: validDutchMax,
     champReduitMaxAssoc: validAssocMax,
@@ -441,6 +575,13 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
     dailyBudgetPct: clamp(raw.dailyBudgetPct, 0.04, 0.35, currentConfig.dailyBudgetPct ?? 0.15),
     dailyStopLossPct: clamp(raw.dailyStopLossPct, 0.03, 0.25, currentConfig.dailyStopLossPct ?? 0.08),
     preferFlexi: typeof raw.preferFlexi === 'boolean' ? raw.preferFlexi : currentConfig.preferFlexi ?? true,
+    autoValidatePreStart:
+      typeof raw.autoValidatePreStart === 'boolean'
+        ? raw.autoValidatePreStart
+        : currentConfig.autoValidatePreStart ?? true,
+    autoValidateLeadSeconds: Math.round(
+      clamp(raw.autoValidateLeadSeconds, 15, 180, currentConfig.autoValidateLeadSeconds ?? 60),
+    ),
   };
 }
 
@@ -598,8 +739,145 @@ function settleSimulationBet(
   };
 }
 
+function placeRecommendedTicketsForRaceInternal(
+  detail: RaceDetail,
+  options: { autoPlaced?: boolean; allowPartialBudget?: boolean } = {},
+): {
+  placedCount: number;
+  totalStakePlaced: number;
+  bets: SimulationBet[];
+  insufficientBalanceError?: string;
+} {
+  const bettingStatus = getRaceBettingStatus(detail);
+  if (!bettingStatus.allowed) {
+    return { placedCount: 0, totalStakePlaced: 0, bets: [] };
+  }
+
+  const effectiveRunnersCount = Math.min(detail.runnersCount || detail.runners.length, detail.runners.length);
+  const runnerNumbers = detail.runners.map((r) => r.numPmu);
+  const existingKeys = new Set(
+    simulationBets
+      .filter((b) => b.raceId === detail.raceId || b.raceKey === detail.raceKey)
+      .map((b) => `${b.betFormat}:${[...b.selection].sort((a, b) => a - b).join('-')}`),
+  );
+
+  const pendingTickets = detail.tickets.filter((t) => {
+    const key = `${t.format}:${[...t.selection].sort((a, b) => a - b).join('-')}`;
+    if (existingKeys.has(key)) return false;
+    return validatePmuBet({
+      format: t.format,
+      runnersCount: effectiveRunnersCount,
+      isEventRace: Boolean(detail.isEventRace),
+      runnerNumbers,
+      selection: t.selection,
+      stake: t.recommendedStake,
+    }).valid;
+  });
+
+  if (pendingTickets.length === 0) {
+    return { placedCount: 0, totalStakePlaced: 0, bets: [] };
+  }
+
+  const { wallet } = computeSimulationWalletAndCurve();
+  const totalNeeded = Number(pendingTickets.reduce((s, t) => s + t.recommendedStake, 0).toFixed(2));
+
+  let chosenTickets = pendingTickets;
+  if (options.allowPartialBudget) {
+    let remaining = wallet.availableBalance;
+    const prioritized = [...pendingTickets].sort(
+      (a, b) => b.ev * b.recommendedStake - a.ev * a.recommendedStake,
+    );
+    chosenTickets = [];
+    for (const t of prioritized) {
+      if (t.recommendedStake <= remaining + 0.001) {
+        chosenTickets.push(t);
+        remaining = Number((remaining - t.recommendedStake).toFixed(2));
+      }
+    }
+    if (chosenTickets.length === 0) {
+      return { placedCount: 0, totalStakePlaced: 0, bets: [] };
+    }
+  } else if (totalNeeded > wallet.availableBalance + 0.001) {
+    return {
+      placedCount: 0,
+      totalStakePlaced: 0,
+      bets: [],
+      insufficientBalanceError: `Solde disponible insuffisant (${totalNeeded.toFixed(2)} € requis, ${wallet.availableBalance.toFixed(2)} € disponibles).`,
+    };
+  }
+
+  const createdBets: SimulationBet[] = [];
+  let actualTotal = 0;
+  for (const t of chosenTickets) {
+    const stake = Number(t.recommendedStake.toFixed(2));
+    actualTotal += stake;
+    const settled = settleSimulationBet(t.format, t.selection, stake, t.estOdds, detail);
+    const sep = PMU_RULES[t.format].ordered ? ' → ' : ' · ';
+    const selectionLabel = t.selection
+      .map((num, idx) => `#${num} ${t.selectionNames[idx] || ''}`.trim())
+      .join(sep);
+
+    createdBets.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      raceId: detail.raceId,
+      raceKey: detail.raceKey,
+      raceTitle: detail.title,
+      hippodrome: detail.hippodrome,
+      raceDate: detail.raceDate,
+      raceStartTime: detail.startTime,
+      betFormat: t.format,
+      selection: t.selection,
+      selectionLabel,
+      stake,
+      oddsAtBet: Number(t.estOdds.toFixed(2)),
+      modelProb: t.modelProb,
+      evExpected: t.ev,
+      kellyRecommended: stake,
+      isRecommended: true,
+      autoPlaced: Boolean(options.autoPlaced),
+      status: settled.status,
+      winRank: settled.winRank,
+      payoutReturn: settled.payoutReturn,
+      netProfit: settled.netProfit,
+      frozenAt: detail.frozenAt,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  simulationBets = [...createdBets.reverse(), ...simulationBets];
+  savePersistedBets();
+  return {
+    placedCount: createdBets.length,
+    totalStakePlaced: Number(actualTotal.toFixed(2)),
+    bets: createdBets,
+  };
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const raw = req.headers.authorization;
+  if (typeof raw !== 'string') return null;
+  const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
+  return match ? match[1].trim() : null;
+}
+
+interface AuthenticatedRequest extends express.Request {
+  authUser?: { username: string; displayName: string };
+}
+
+function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
+  const token = extractBearerToken(req);
+  const verified = verifySessionToken(token);
+  if (!verified.valid) {
+    res.status(401).json({ error: 'Authentification requise. Veuillez vous connecter.' });
+    return;
+  }
+  req.authUser = { username: verified.username, displayName: verified.displayName };
+  next();
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -607,10 +885,142 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
+    if (!isBooting && engineResult && currentConfig.autoValidatePreStart !== false) {
+      const lastCheckMs = lastAutoBetCheckedAt ? Date.parse(lastAutoBetCheckedAt) : 0;
+      if (Date.now() - lastCheckMs > 10_000) {
+        setImmediate(() => void runAutoValidatePreStartTick());
+      }
+    }
     res.json({
       ready: !isBooting && engineResult !== null,
       booting: isBooting,
       error: bootError,
+    });
+  });
+
+  app.get('/api/cron/tick', async (req, res) => {
+    const cronSecret = process.env.CRON_SECRET?.trim();
+    if (cronSecret) {
+      const provided =
+        typeof req.query.secret === 'string'
+          ? req.query.secret.trim()
+          : extractBearerToken(req) || '';
+      const a = crypto.createHash('sha256').update(provided).digest();
+      const b = crypto.createHash('sha256').update(cronSecret).digest();
+      if (!crypto.timingSafeEqual(a, b)) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
+    }
+    if (isBooting || !engineResult) {
+      return res.status(503).json({ ready: false, booting: isBooting });
+    }
+    await runAutoValidatePreStartTick();
+    void refreshTodayOpenOddsBackground();
+    const lastFullMs = lastSyncedAt ? Date.parse(lastSyncedAt) : 0;
+    if (Date.now() - lastFullMs > 4 * 60_000) {
+      void syncPmuAndRecalibrate({ force: false });
+    }
+    res.json({ ok: true, ready: true });
+  });
+
+  // Public authentication endpoints
+  app.get('/api/auth/status', (_req, res) => {
+    res.json(getAuthStatus());
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    const rate = checkAuthRateLimit(clientIp);
+    if (!rate.allowed) {
+      return res.status(429).json({
+        error: `Trop de tentatives. Réessayez dans ${rate.retryAfterSec} secondes.`,
+      });
+    }
+    const result = setupInitialTwoAccounts(req.body?.accounts);
+    if (!result.ok) {
+      recordAuthFailure(clientIp);
+      return res.status(result.status).json({ error: result.error });
+    }
+    clearAuthFailures(clientIp);
+    const firstUser = result.usernames[0];
+    const session = createSessionToken(firstUser.trim().toLowerCase(), firstUser);
+    res.status(201).json({
+      ok: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      username: firstUser,
+      usernames: result.usernames,
+      managedByEnv: false,
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    const rate = checkAuthRateLimit(clientIp);
+    if (!rate.allowed) {
+      return res.status(429).json({
+        error: `Trop de tentatives échouées. Réessayez dans ${rate.retryAfterSec} secondes.`,
+      });
+    }
+    const status = getAuthStatus();
+    if (!status.configured) {
+      return res.status(409).json({
+        error: 'Les 2 accès autorisés doivent d’abord être définis.',
+        setupRequired: true,
+      });
+    }
+    const check = verifyCredentials(req.body?.username, req.body?.password);
+    if (!check.ok) {
+      recordAuthFailure(clientIp);
+      return res.status(401).json({ error: 'Identifiant ou mot de passe incorrect.' });
+    }
+    clearAuthFailures(clientIp);
+    const session = createSessionToken(check.username, check.displayName);
+    res.json({
+      ok: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      username: check.displayName,
+      managedByEnv: status.managedByEnv,
+    });
+  });
+
+  // Protect ALL subsequent /api/* routes (data, engine config, simulation, exports)
+  app.use('/api', requireAuth);
+
+  app.get('/api/auth/me', (req: AuthenticatedRequest, res) => {
+    const status = getAuthStatus();
+    res.json({
+      username: req.authUser?.displayName || req.authUser?.username || '',
+      managedByEnv: status.managedByEnv,
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    revokeSessionToken(extractBearerToken(req));
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/update-accounts', (req: AuthenticatedRequest, res) => {
+    const actingUsername = req.authUser?.username || '';
+    const result = updateClaimedTwoAccounts(
+      actingUsername,
+      req.body?.currentPassword,
+      req.body?.accounts,
+    );
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    // Issue a fresh session token for the first updated username and revoke previous token
+    revokeSessionToken(extractBearerToken(req));
+    const nextUser = result.usernames[0];
+    const session = createSessionToken(nextUser.trim().toLowerCase(), nextUser);
+    res.json({
+      ok: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      username: nextUser,
+      usernames: result.usernames,
     });
   });
 
@@ -832,7 +1242,7 @@ async function startServer() {
       );
     }
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="turfprob-rv-audit-walkforward.csv"');
+    res.setHeader('Content-Disposition', 'attachment; filename="prob-qg-audit-walkforward.csv"');
     res.send(rows.join('\n'));
   });
 
@@ -840,11 +1250,18 @@ async function startServer() {
     const nextConfig = sanitizeConfig(req.body?.config || req.body || {});
     currentConfig = nextConfig;
     savePersistedEngineConfig(currentConfig, true);
+    if (engineResult) {
+      engineResult.rescoreTodayWithConfig(currentConfig, getActiveTodayDate());
+    }
+    if (currentConfig.autoValidatePreStart !== false) {
+      setImmediate(() => void runAutoValidatePreStartTick());
+    }
     res.json({
       ok: true,
       config: currentConfig,
       configSavedAt,
       configUserCustomized: true,
+      summary: buildSummaryResponse(),
     });
   });
 
@@ -884,6 +1301,10 @@ async function startServer() {
     const settled = simulationBets.filter((b) => b.status !== 'PENDING');
     const won = settled.filter((b) => b.status === 'WON').length;
     const { wallet, equityCurve } = computeSimulationWalletAndCurve();
+    const activeToday = getActiveTodayDate();
+    const autoPlacedTodayCount = simulationBets.filter(
+      (b) => b.autoPlaced && b.raceDate === activeToday,
+    ).length;
     return {
       bets: simulationBets.map((b) => ({ ...b, isRecommended: resolveIsRecommendedBet(b) })),
       lastResetAt: lastSimResetAt,
@@ -898,6 +1319,13 @@ async function startServer() {
         totalReturn: Number(totalReturn.toFixed(2)),
         netProfit: Number((totalReturn - totalStake).toFixed(2)),
         roiPct: totalStake > 0 ? Number((((totalReturn - totalStake) / totalStake) * 100).toFixed(2)) : 0,
+      },
+      autoBetting: {
+        enabled: currentConfig.autoValidatePreStart !== false,
+        leadSeconds: currentConfig.autoValidateLeadSeconds ?? 60,
+        lastCheckedAt: lastAutoBetCheckedAt,
+        lastAutoPlacedAt: lastAutoBetPlacedAt,
+        autoPlacedTodayCount,
       },
     };
   }
@@ -1068,79 +1496,20 @@ async function startServer() {
       return res.status(400).json({ error: bettingStatus.reason || 'Mises fermées : le départ de la course est atteint.' });
     }
 
-    const effectiveRunnersCount = Math.min(detail.runnersCount || detail.runners.length, detail.runners.length);
-    const runnerNumbers = detail.runners.map((r) => r.numPmu);
-    const existingKeys = new Set(
-      simulationBets
-        .filter((b) => b.raceId === detail.raceId)
-        .map((b) => `${b.betFormat}:${[...b.selection].sort((a, b) => a - b).join('-')}`),
-    );
-
-    const pendingTickets = detail.tickets.filter((t) => {
-      const key = `${t.format}:${[...t.selection].sort((a, b) => a - b).join('-')}`;
-      if (existingKeys.has(key)) return false;
-      return validatePmuBet({
-        format: t.format,
-        runnersCount: effectiveRunnersCount,
-        isEventRace: Boolean(detail.isEventRace),
-        runnerNumbers,
-        selection: t.selection,
-        stake: t.recommendedStake,
-      }).valid;
+    const result = placeRecommendedTicketsForRaceInternal(detail, {
+      autoPlaced: false,
+      allowPartialBudget: false,
     });
-
-    if (pendingTickets.length === 0) {
+    if (result.insufficientBalanceError) {
+      return res.status(400).json({ error: result.insufficientBalanceError });
+    }
+    if (result.placedCount === 0) {
       return res.json({ placedCount: 0, totalStakePlaced: 0 });
     }
-
-    const totalNeeded = Number(pendingTickets.reduce((s, t) => s + t.recommendedStake, 0).toFixed(2));
-    const { wallet } = computeSimulationWalletAndCurve();
-    if (totalNeeded > wallet.availableBalance + 0.001) {
-      return res.status(400).json({
-        error: `Solde disponible insuffisant (${totalNeeded.toFixed(2)} € requis, ${wallet.availableBalance.toFixed(2)} € disponibles).`,
-      });
-    }
-
-    const createdBets: SimulationBet[] = [];
-    for (const t of pendingTickets) {
-      const settled = settleSimulationBet(t.format, t.selection, t.recommendedStake, t.estOdds, detail);
-      const sep = PMU_RULES[t.format].ordered ? ' → ' : ' · ';
-      const selectionLabel = t.selection
-        .map((num, idx) => `#${num} ${t.selectionNames[idx] || ''}`.trim())
-        .join(sep);
-
-      createdBets.push({
-        id: crypto.randomBytes(5).toString('hex'),
-        raceId: detail.raceId,
-        raceKey: detail.raceKey,
-        raceTitle: detail.title,
-        hippodrome: detail.hippodrome,
-        raceDate: detail.raceDate,
-        raceStartTime: detail.startTime,
-        betFormat: t.format,
-        selection: t.selection,
-        selectionLabel,
-        stake: Number(t.recommendedStake.toFixed(2)),
-        oddsAtBet: Number(t.estOdds.toFixed(2)),
-        modelProb: t.modelProb,
-        evExpected: t.ev,
-        kellyRecommended: t.recommendedStake,
-        isRecommended: true,
-        status: settled.status,
-        winRank: settled.winRank,
-        payoutReturn: settled.payoutReturn,
-        netProfit: settled.netProfit,
-        frozenAt: detail.frozenAt,
-        createdAt: new Date().toISOString(),
-      });
-    }
-
-    simulationBets = [...createdBets.reverse(), ...simulationBets];
-    savePersistedBets();
     res.status(201).json({
-      placedCount: createdBets.length,
-      totalStakePlaced: totalNeeded,
-      bets: createdBets,
+      placedCount: result.placedCount,
+      totalStakePlaced: result.totalStakePlaced,
+      bets: result.bets,
     });
   });
 
@@ -1452,6 +1821,7 @@ async function startServer() {
 
   app.post('/api/simulation/reset', (_req, res) => {
     simulationBets = [];
+    autoTriggeredRaceKeys.clear();
     lastSimResetAt = new Date().toISOString();
     savePersistedBets();
     res.json({ ok: true, lastResetAt: lastSimResetAt });

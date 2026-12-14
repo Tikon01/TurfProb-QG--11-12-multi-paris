@@ -133,6 +133,67 @@ export function fmtLastSync(iso?: string | null): string {
   return `${dateStr} à ${timeStr}`;
 }
 
+// In-memory session token ONLY (never stored in localStorage/sessionStorage)
+let authToken: string | null = null;
+const unauthorizedListeners = new Set<() => void>();
+
+export type SimulationMutationEvent =
+  | { type: 'SYNC_BETS'; bets: SimulationBet[]; lastResetAt?: string | null }
+  | { type: 'UPSERT_BETS'; bets: SimulationBet[] }
+  | { type: 'DELETE_BET'; betId: string }
+  | { type: 'CLEAR_PENDING' }
+  | { type: 'RESET_PORTFOLIO'; resetAt: string };
+
+const simulationListeners = new Set<(ev: SimulationMutationEvent) => void>();
+
+export function onSimulationMutation(listener: (ev: SimulationMutationEvent) => void): () => void {
+  simulationListeners.add(listener);
+  return () => {
+    simulationListeners.delete(listener);
+  };
+}
+
+function emitSimulationMutation(ev: SimulationMutationEvent): void {
+  for (const cb of simulationListeners) {
+    cb(ev);
+  }
+}
+
+export function setAuthToken(token: string | null): void {
+  authToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+export function onAuthUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (authToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+  const res = await fetch(input, { ...init, headers });
+  if (
+    res.status === 401 &&
+    !input.startsWith('/api/auth/login') &&
+    !input.startsWith('/api/auth/setup') &&
+    !input.startsWith('/api/auth/status')
+  ) {
+    authToken = null;
+    for (const cb of unauthorizedListeners) {
+      cb();
+    }
+  }
+  return res;
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let msg = `Erreur HTTP ${res.status}`;
@@ -147,12 +208,88 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface AuthStatusResponse {
+  configured: boolean;
+  setupRequired: boolean;
+  managedByEnv: boolean;
+  accountsCount: number;
+}
+
+export interface AuthSessionResponse {
+  ok: boolean;
+  token: string;
+  expiresAt: string;
+  username: string;
+  usernames?: string[];
+  managedByEnv?: boolean;
+}
+
+export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  return handleJson(await fetch('/api/auth/status'));
+}
+
+export async function setupAuthAccounts(
+  accounts: Array<{ username: string; password: string }>,
+): Promise<AuthSessionResponse> {
+  const data = await handleJson<AuthSessionResponse>(
+    await fetch('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accounts }),
+    }),
+  );
+  if (data.token) setAuthToken(data.token);
+  return data;
+}
+
+export async function loginWithCredentials(
+  username: string,
+  password: string,
+): Promise<AuthSessionResponse> {
+  const data = await handleJson<AuthSessionResponse>(
+    await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    }),
+  );
+  if (data.token) setAuthToken(data.token);
+  return data;
+}
+
+export async function logoutSession(): Promise<void> {
+  try {
+    if (authToken) {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    }
+  } catch {
+    // ignore network error on logout
+  } finally {
+    setAuthToken(null);
+  }
+}
+
+export async function updateAuthAccounts(
+  currentPassword: string,
+  accounts: Array<{ username: string; password: string }>,
+): Promise<AuthSessionResponse> {
+  const data = await handleJson<AuthSessionResponse>(
+    await apiFetch('/api/auth/update-accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword, accounts }),
+    }),
+  );
+  if (data.token) setAuthToken(data.token);
+  return data;
+}
+
 export async function fetchHealth(): Promise<{ ready: boolean; booting: boolean; error: string | null }> {
   return handleJson(await fetch('/api/health'));
 }
 
 export async function fetchSummary(): Promise<TrackRecordSummary> {
-  return handleJson(await fetch('/api/summary'));
+  return handleJson(await apiFetch('/api/summary'));
 }
 
 export interface RacesPageResponse {
@@ -185,7 +322,7 @@ export async function fetchRaces(params: {
   if (params.date) qs.set('date', params.date);
   if (params.page) qs.set('page', String(params.page));
   if (params.limit) qs.set('limit', String(params.limit));
-  return handleJson(await fetch(`/api/races?${qs.toString()}`));
+  return handleJson(await apiFetch(`/api/races?${qs.toString()}`));
 }
 
 export async function syncPmuLive(): Promise<{
@@ -200,11 +337,11 @@ export async function syncPmuLive(): Promise<{
   } | null;
   summary: TrackRecordSummary;
 }> {
-  return handleJson(await fetch('/api/pmu/sync', { method: 'POST' }));
+  return handleJson(await apiFetch('/api/pmu/sync', { method: 'POST' }));
 }
 
 export async function fetchRaceDetail(raceId: number, live = true): Promise<RaceDetail> {
-  return handleJson(await fetch(`/api/races/${raceId}${live ? '' : '?live=0'}`));
+  return handleJson(await apiFetch(`/api/races/${raceId}${live ? '' : '?live=0'}`));
 }
 
 export async function saveEngineConfig(
@@ -214,9 +351,10 @@ export async function saveEngineConfig(
   config: EngineConfig;
   configSavedAt?: string | null;
   configUserCustomized?: boolean;
+  summary?: TrackRecordSummary | null;
 }> {
   return handleJson(
-    await fetch('/api/engine/config', {
+    await apiFetch('/api/engine/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ config }),
@@ -229,7 +367,7 @@ export async function recalibrateEngine(
   note?: string,
 ): Promise<TrackRecordSummary> {
   return handleJson(
-    await fetch('/api/engine/recalibrate', {
+    await apiFetch('/api/engine/recalibrate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ config, note }),
@@ -238,7 +376,7 @@ export async function recalibrateEngine(
 }
 
 export async function resetEngine(): Promise<TrackRecordSummary> {
-  return handleJson(await fetch('/api/engine/reset', { method: 'POST' }));
+  return handleJson(await apiFetch('/api/engine/reset', { method: 'POST' }));
 }
 
 export interface SimulationBetsResponse {
@@ -256,17 +394,28 @@ export interface SimulationBetsResponse {
     netProfit: number;
     roiPct: number;
   };
+  autoBetting?: {
+    enabled: boolean;
+    leadSeconds: number;
+    lastCheckedAt: string | null;
+    lastAutoPlacedAt: string | null;
+    autoPlacedTodayCount: number;
+  };
 }
 
-export async function fetchSimulationBets(): Promise<SimulationBetsResponse> {
-  return handleJson(await fetch('/api/simulation/bets'));
+export async function fetchSimulationBets(emitSync = true): Promise<SimulationBetsResponse> {
+  const data = await handleJson<SimulationBetsResponse>(await apiFetch('/api/simulation/bets'));
+  if (emitSync) {
+    emitSimulationMutation({ type: 'SYNC_BETS', bets: data.bets, lastResetAt: data.lastResetAt });
+  }
+  return data;
 }
 
 export async function restoreSimulationBets(
   bets: SimulationBet[],
 ): Promise<SimulationBetsResponse & { restored: boolean }> {
   return handleJson(
-    await fetch('/api/simulation/restore', {
+    await apiFetch('/api/simulation/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bets }),
@@ -280,25 +429,31 @@ export async function placeSimulationBet(payload: {
   selection: number[];
   stake: number;
 }): Promise<SimulationBet> {
-  return handleJson(
-    await fetch('/api/simulation/bets', {
+  const bet = await handleJson<SimulationBet>(
+    await apiFetch('/api/simulation/bets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
   );
+  emitSimulationMutation({ type: 'UPSERT_BETS', bets: [bet] });
+  return bet;
 }
 
 export async function placeRecommendedBetsForRace(
   raceId: number,
 ): Promise<{ placedCount: number; totalStakePlaced: number; bets?: SimulationBet[] }> {
-  return handleJson(
-    await fetch('/api/simulation/place-recommended', {
+  const res = await handleJson<{ placedCount: number; totalStakePlaced: number; bets?: SimulationBet[] }>(
+    await apiFetch('/api/simulation/place-recommended', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ raceId }),
     }),
   );
+  if (res.bets && res.bets.length > 0) {
+    emitSimulationMutation({ type: 'UPSERT_BETS', bets: res.bets });
+  }
+  return res;
 }
 
 export async function placeAllRecommendedBets(filters?: {
@@ -314,29 +469,62 @@ export async function placeAllRecommendedBets(filters?: {
   totalStakePlaced: number;
   bets?: SimulationBet[];
 }> {
-  return handleJson(
-    await fetch('/api/simulation/place-all-recommended', {
+  const res = await handleJson<{
+    placedCount: number;
+    skippedForBalanceCount: number;
+    skippedTooCloseCount?: number;
+    totalStakePlaced: number;
+    bets?: SimulationBet[];
+  }>(
+    await apiFetch('/api/simulation/place-all-recommended', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(filters || {}),
     }),
   );
+  if (res.bets && res.bets.length > 0) {
+    emitSimulationMutation({ type: 'UPSERT_BETS', bets: res.bets });
+  }
+  return res;
 }
 
 export async function resetSimulationPortfolio(): Promise<{ ok: boolean }> {
-  return handleJson(await fetch('/api/simulation/reset', { method: 'POST' }));
+  const res = await handleJson<{ ok: boolean }>(await apiFetch('/api/simulation/reset', { method: 'POST' }));
+  emitSimulationMutation({ type: 'RESET_PORTFOLIO', resetAt: new Date().toISOString() });
+  return res;
 }
 
 export async function clearPendingSimulationBets(): Promise<{ ok: boolean; deletedCount: number }> {
-  return handleJson(await fetch('/api/simulation/bets/pending', { method: 'DELETE' }));
+  const res = await handleJson<{ ok: boolean; deletedCount: number }>(
+    await apiFetch('/api/simulation/bets/pending', { method: 'DELETE' }),
+  );
+  emitSimulationMutation({ type: 'CLEAR_PENDING' });
+  return res;
 }
 
 export async function deleteSimulationBet(id: string): Promise<void> {
-  await handleJson(await fetch(`/api/simulation/bets/${id}`, { method: 'DELETE' }));
+  await handleJson(await apiFetch(`/api/simulation/bets/${id}`, { method: 'DELETE' }));
+  emitSimulationMutation({ type: 'DELETE_BET', betId: id });
 }
 
 export async function fetchSchemaSql(): Promise<{ v1: string; v2: string }> {
-  return handleJson(await fetch('/api/schema-sql'));
+  return handleJson(await apiFetch('/api/schema-sql'));
+}
+
+export async function downloadAuditCsv(): Promise<void> {
+  const res = await apiFetch('/api/audit/export.csv');
+  if (!res.ok) {
+    throw new Error(`Erreur export CSV (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'prob-qg-audit-walkforward.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export interface MultiScenariosResponse {
@@ -360,7 +548,7 @@ export async function fetchMultiScenarios(params?: {
   if (params?.search) qs.set('search', params.search);
   if (params?.raceId) qs.set('raceId', String(params.raceId));
   const query = qs.toString();
-  return handleJson(await fetch(`/api/multi-scenarios${query ? `?${query}` : ''}`));
+  return handleJson(await apiFetch(`/api/multi-scenarios${query ? `?${query}` : ''}`));
 }
 
 export async function computeCustomDutching(payload: {
@@ -371,7 +559,7 @@ export async function computeCustomDutching(payload: {
   budget: number;
 }): Promise<CustomDutchingResult> {
   return handleJson(
-    await fetch('/api/multi-scenarios/dutching', {
+    await apiFetch('/api/multi-scenarios/dutching', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -391,13 +579,22 @@ export async function placeScenarioInSimulation(payload: {
   totalStakePlaced: number;
   bets: SimulationBet[];
 }> {
-  return handleJson(
-    await fetch('/api/simulation/place-scenario', {
+  const res = await handleJson<{
+    placedCount: number;
+    skippedCount: number;
+    totalStakePlaced: number;
+    bets: SimulationBet[];
+  }>(
+    await apiFetch('/api/simulation/place-scenario', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
   );
+  if (res.bets && res.bets.length > 0) {
+    emitSimulationMutation({ type: 'UPSERT_BETS', bets: res.bets });
+  }
+  return res;
 }
 
 const ENGINE_CONFIG_STORAGE_KEY = 'turfprob_engine_config_v1';

@@ -68,6 +68,7 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
     'PICK5',
     'QUINTE',
   ],
+  recommendationOpenness: 50,
   multiBetMode: 'BALANCED',
   dutchingMaxRunners: 3,
   champReduitMaxAssoc: 3,
@@ -75,6 +76,8 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   dailyBudgetPct: 0.15,
   dailyStopLossPct: 0.08,
   preferFlexi: true,
+  autoValidatePreStart: true,
+  autoValidateLeadSeconds: 60,
 };
 
 interface DisciplineModel {
@@ -220,7 +223,8 @@ export interface WalkForwardEngineResult {
   raceDetailsById: Map<number, RaceDetail>;
   rawRaceById: Map<number, RawRace>;
   scoreOnDemand: (race: RawRace) => RaceDetail;
-  rescoreTodayRace: (race: RawRace) => RaceDetail;
+  rescoreTodayRace: (race: RawRace, nextConfig?: EngineConfig) => RaceDetail;
+  rescoreTodayWithConfig: (nextConfig: EngineConfig, activeTodayDate?: string) => number;
 }
 
 const ROLLING_PROB_WINDOW = 10000;
@@ -454,11 +458,14 @@ export function runWalkForwardEngine(
   const recentCutoffIdx = Math.max(0, dataset.races.length - 1200);
   let globalRaceIdx = 0;
 
+  let liveConfig: EngineConfig = { ...config };
+
   // Helper to score a single race against current state & models
   const scoreRaceInternal = (
     race: RawRace,
     fState: FeatureState,
     mMap: Record<Discipline, DisciplineModel>,
+    activeCfg: EngineConfig = config,
   ) => {
     const model = mMap[race.discipline];
     const { featureVectors, marketWinProbs, signals, speedProxies } = extractRaceFeatures(race, fState);
@@ -472,12 +479,12 @@ export function runWalkForwardEngine(
     const rawPlaceProbs = normalizeToSum(rawPlaceProbsUnnorm, kPlaces);
 
     const calWinUnnorm = rawWinProbs.map((p, i) =>
-      model.winCal.calibrate(p, race.runners[i].currentOdds, config.calibrationMode),
+      model.winCal.calibrate(p, race.runners[i].currentOdds, activeCfg.calibrationMode),
     );
     const calWinProbs = normalizeToSum(calWinUnnorm, 1.0);
 
     const calPlaceUnnorm = rawPlaceProbs.map((p, i) =>
-      model.placeCal.calibrate(p, race.runners[i].currentOdds, config.calibrationMode),
+      model.placeCal.calibrate(p, race.runners[i].currentOdds, activeCfg.calibrationMode),
     );
     const calPlaceProbs = normalizeToSum(calPlaceUnnorm, kPlaces);
 
@@ -485,8 +492,8 @@ export function runWalkForwardEngine(
       const estPlaceOdds = estimatePmuPlaceOdds(marketPlaceProbs[i], r.currentOdds, race.runnersCount);
       const winEv = calWinProbs[i] * r.currentOdds - 1;
       const placeEv = calPlaceProbs[i] * estPlaceOdds - 1;
-      const kw = computeFractionalKellyStake(calWinProbs[i], r.currentOdds, 'SIMPLE_GAGNANT', config);
-      const kp = computeFractionalKellyStake(calPlaceProbs[i], estPlaceOdds, 'SIMPLE_PLACE', config);
+      const kw = computeFractionalKellyStake(calWinProbs[i], r.currentOdds, 'SIMPLE_GAGNANT', activeCfg);
+      const kp = computeFractionalKellyStake(calPlaceProbs[i], estPlaceOdds, 'SIMPLE_PLACE', activeCfg);
 
       const fairWinOdds = Number((1 / Math.max(0.008, calWinProbs[i])).toFixed(2));
       const fairPlaceOdds = Number((1 / Math.max(0.015, calPlaceProbs[i])).toFixed(2));
@@ -559,7 +566,7 @@ export function runWalkForwardEngine(
       race.officialOrder,
       race.isFinished,
       race.runnersCount,
-      config,
+      activeCfg,
       true,
       race.isEventRace,
       race.discipline,
@@ -1230,8 +1237,8 @@ export function runWalkForwardEngine(
       netProfit: r.netProfit,
     }));
 
-  const buildFreshRaceDetail = (race: RawRace): RaceDetail => {
-    const scored = scoreRaceInternal(race, featureState, models);
+  const buildFreshRaceDetail = (race: RawRace, activeCfg: EngineConfig = liveConfig): RaceDetail => {
+    const scored = scoreRaceInternal(race, featureState, models, activeCfg);
     const raceStake = scored.calTickets.reduce((s, t) => s + t.recommendedStake, 0);
     const raceReturn = scored.calTickets.reduce((s, t) => s + t.payoutReturn, 0);
 
@@ -1315,15 +1322,16 @@ export function runWalkForwardEngine(
   const scoreOnDemand = (race: RawRace): RaceDetail => {
     const existing = raceDetailsById.get(race.raceId);
     if (existing) return existing;
-    const detail = buildFreshRaceDetail(race);
+    const detail = buildFreshRaceDetail(race, liveConfig);
     if (!race.isFinished || liveProbHistory.has(race.raceId)) {
       applyLiveProbDelta(race.raceId, detail.runners, false);
     }
     return detail;
   };
 
-  const rescoreTodayRace = (race: RawRace): RaceDetail => {
-    const detail = buildFreshRaceDetail(race);
+  const rescoreTodayRace = (race: RawRace, nextConfig?: EngineConfig): RaceDetail => {
+    if (nextConfig) liveConfig = { ...nextConfig };
+    const detail = buildFreshRaceDetail(race, liveConfig);
     applyLiveProbDelta(race.raceId, detail.runners, true);
     const { runners: _runners, tickets: _tickets, ...summaryPart } = detail;
     rawRaceById.set(race.raceId, race);
@@ -1335,57 +1343,80 @@ export function runWalkForwardEngine(
     return detail;
   };
 
-  return {
-    summary: {
-      datasetStats: {
-        totalRaces: dataset.races.length,
-        finishedRaces,
-        evaluatedRaces,
-        totalRunners: dataset.totalRunners,
-        uniqueHorses: dataset.uniqueHorses,
-        repeatHorses: dataset.repeatHorses,
-        dateStart: dataset.dateStart,
-        dateEnd: dataset.dateEnd,
-        raceDays: dataset.raceDays,
-        frozenBeforeStartPct: 100,
-        computeTimeMs,
-      },
-      config: { ...config },
-      headline: {
-        legacyBrier: Number(avgLegacyBrier.toFixed(5)),
-        v2RawBrierWin: Number(v2RawBrierWin.toFixed(5)),
-        v2CalBrierWin: Number(v2CalBrierWin.toFixed(5)),
-        brierWinGainPct: Number(brierWinGainPct.toFixed(2)),
-        v2RawBrierPlace: Number(v2RawBrierPlace.toFixed(5)),
-        v2CalBrierPlace: Number(v2CalBrierPlace.toFixed(5)),
-        brierPlaceGainPct: Number(brierPlaceGainPct.toFixed(2)),
-        legacyStake: Number(legacyStakeTotal.toFixed(1)),
-        legacyReturn: Number(legacyReturnTotal.toFixed(1)),
-        legacyRoiPct: Number(legacyRoiPct.toFixed(2)),
-        v2RawStake: Number(v2RawStakeTotal.toFixed(1)),
-        v2RawReturn: Number(v2RawReturnTotal.toFixed(1)),
-        v2RawRoiPct: Number(v2RawRoiPct.toFixed(2)),
-        v2CalStake: Number(v2CalStakeTotal.toFixed(1)),
-        v2CalReturn: Number(v2CalReturnTotal.toFixed(1)),
-        v2CalRoiPct: Number(v2CalRoiPct.toFixed(2)),
-        v2CalNetProfit: Number((v2CalReturnTotal - v2CalStakeTotal).toFixed(1)),
-        v2BetsCount,
-        sharpeRatio: Number(sharpeRatio.toFixed(2)),
-        maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
-      },
-      byDiscipline,
-      byOddsBracket,
-      byFormat,
-      equityCurve,
-      calibrationLogs,
-      recentFreezeAudit,
-      reliabilityWin,
-      reliabilityPlace,
+  const summaryObj: TrackRecordSummary = {
+    datasetStats: {
+      totalRaces: dataset.races.length,
+      finishedRaces,
+      evaluatedRaces,
+      totalRunners: dataset.totalRunners,
+      uniqueHorses: dataset.uniqueHorses,
+      repeatHorses: dataset.repeatHorses,
+      dateStart: dataset.dateStart,
+      dateEnd: dataset.dateEnd,
+      raceDays: dataset.raceDays,
+      frozenBeforeStartPct: 100,
+      computeTimeMs,
     },
+    config: { ...config },
+    headline: {
+      legacyBrier: Number(avgLegacyBrier.toFixed(5)),
+      v2RawBrierWin: Number(v2RawBrierWin.toFixed(5)),
+      v2CalBrierWin: Number(v2CalBrierWin.toFixed(5)),
+      brierWinGainPct: Number(brierWinGainPct.toFixed(2)),
+      v2RawBrierPlace: Number(v2RawBrierPlace.toFixed(5)),
+      v2CalBrierPlace: Number(v2CalBrierPlace.toFixed(5)),
+      brierPlaceGainPct: Number(brierPlaceGainPct.toFixed(2)),
+      legacyStake: Number(legacyStakeTotal.toFixed(1)),
+      legacyReturn: Number(legacyReturnTotal.toFixed(1)),
+      legacyRoiPct: Number(legacyRoiPct.toFixed(2)),
+      v2RawStake: Number(v2RawStakeTotal.toFixed(1)),
+      v2RawReturn: Number(v2RawReturnTotal.toFixed(1)),
+      v2RawRoiPct: Number(v2RawRoiPct.toFixed(2)),
+      v2CalStake: Number(v2CalStakeTotal.toFixed(1)),
+      v2CalReturn: Number(v2CalReturnTotal.toFixed(1)),
+      v2CalRoiPct: Number(v2CalRoiPct.toFixed(2)),
+      v2CalNetProfit: Number((v2CalReturnTotal - v2CalStakeTotal).toFixed(1)),
+      v2BetsCount,
+      sharpeRatio: Number(sharpeRatio.toFixed(2)),
+      maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+    },
+    byDiscipline,
+    byOddsBracket,
+    byFormat,
+    equityCurve,
+    calibrationLogs,
+    recentFreezeAudit,
+    reliabilityWin,
+    reliabilityPlace,
+  };
+
+  const rescoreTodayWithConfig = (nextConfig: EngineConfig, activeTodayDate?: string): number => {
+    liveConfig = { ...nextConfig };
+    summaryObj.config = { ...nextConfig };
+    const targetDate = activeTodayDate || dataset.dateEnd;
+    let count = 0;
+    for (const race of rawRaceById.values()) {
+      if (race.raceDate === targetDate) {
+        const detail = buildFreshRaceDetail(race, liveConfig);
+        const { runners: _runners, tickets: _tickets, ...summaryPart } = detail;
+        raceDetailsById.set(race.raceId, detail);
+        const sIdx = raceSummaryIdxById.get(race.raceId);
+        if (sIdx !== undefined) {
+          raceSummaries[sIdx] = summaryPart;
+        }
+        count++;
+      }
+    }
+    return count;
+  };
+
+  return {
+    summary: summaryObj,
     raceSummaries,
     raceDetailsById,
     rawRaceById,
     scoreOnDemand,
     rescoreTodayRace,
+    rescoreTodayWithConfig,
   };
 }

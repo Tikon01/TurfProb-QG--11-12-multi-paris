@@ -45,19 +45,22 @@ export function classifyTacticalRole(
 ): TacticalRole {
   const consensus = r.signals.signalConsensus ?? 50;
   const isTrotRisky = r.signals.daiRisk >= 0.34;
+  const isOverbetToxic = r.placeEv < -0.20 && r.winEv < -0.18;
 
   if (
     !isTrotRisky &&
-    ((rankByPlace === 0 && r.placeProb >= 0.42) ||
-      (rankByWin === 0 && r.winProb >= 0.22 && consensus >= 54))
+    !isOverbetToxic &&
+    ((rankByPlace === 0 && r.placeProb >= 0.42 && r.placeEv >= -0.12) ||
+      (rankByWin === 0 && r.winProb >= 0.22 && consensus >= 54 && r.winEv >= -0.12))
   ) {
     return 'BASE_BETON';
   }
 
   if (
-    rankByWin <= 2 ||
-    rankByPlace <= 2 ||
-    (r.placeProb >= 0.34 && !isTrotRisky)
+    !isOverbetToxic &&
+    (rankByWin <= 2 ||
+      rankByPlace <= 2 ||
+      (r.placeProb >= 0.34 && !isTrotRisky))
   ) {
     return 'PRIORITE_IA';
   }
@@ -79,11 +82,15 @@ export function classifyTacticalRole(
     return 'OUTSIDER_SPEC';
   }
 
-  if (isTrotRisky || (r.winEv < -0.18 && r.placeEv < -0.14 && r.winProb < 0.05)) {
+  if (
+    isTrotRisky ||
+    (isOverbetToxic && r.placeProb < 0.50) ||
+    (r.winEv < -0.18 && r.placeEv < -0.14 && r.winProb < 0.05)
+  ) {
     return 'A_ECARTER';
   }
 
-  return rankByPlace <= 5 ? 'PRIORITE_IA' : 'OUTSIDER_SPEC';
+  return rankByPlace <= 5 && !isOverbetToxic ? 'PRIORITE_IA' : 'OUTSIDER_SPEC';
 }
 
 export function computeRaceReadability(race: {
@@ -549,26 +556,52 @@ export function buildRaceScenarioBundle(
 
   const { readabilityScore, readabilityLabel, raceProfile } = computeRaceReadability(race);
 
+  const placeValueScore = (r: RunnerPrediction) =>
+    r.placeProb *
+    (1 - Math.min(0.42, r.signals.daiRisk * 0.5)) *
+    (1 + Math.max(-0.55, Math.min(0.85, r.placeEv * 0.95)));
+
   const byWin = [...race.runners].sort((a, b) => b.winProb - a.winProb);
   const byPlace = [...race.runners].sort(
     (a, b) =>
       b.placeProb * (1 - Math.min(0.4, b.signals.daiRisk * 0.5)) -
       a.placeProb * (1 - Math.min(0.4, a.signals.daiRisk * 0.5)),
   );
+  const nonToxicCandidates = race.runners.filter((r) => !(r.placeEv < -0.18 && r.winEv < -0.18));
+  const healthyRunners = nonToxicCandidates.length >= 3 ? nonToxicCandidates : race.runners;
+  const byPlaceValue = [...healthyRunners].sort((a, b) => placeValueScore(b) - placeValueScore(a));
+
   const winRankMap = new Map(byWin.map((r, i) => [r.numPmu, i]));
   const placeRankMap = new Map(byPlace.map((r, i) => [r.numPmu, i]));
 
   const roleOf = (r: RunnerPrediction): TacticalRole =>
-    r.tacticalRole ??
     classifyTacticalRole(r, winRankMap.get(r.numPmu) ?? 99, placeRankMap.get(r.numPmu) ?? 99);
 
-  const basesRaw = byPlace
+  // Pick a genuine Simple Placé anchor: positive-EV reliable contender first, never a -20%/-40% overbet favorite
+  const pickSimplePlaceAnchor = (pool: RunnerPrediction[] = race.runners): RunnerPrediction | null => {
+    const reliable = pool.filter((r) => r.placeProb >= 0.25 && r.signals.daiRisk <= 0.35);
+    const evPositive = reliable
+      .filter((r) => r.placeEv >= 0)
+      .sort(
+        (a, b) =>
+          b.placeProb * 1.1 + Math.min(0.5, b.placeEv) * 0.7 -
+          (a.placeProb * 1.1 + Math.min(0.5, a.placeEv) * 0.7),
+      );
+    if (evPositive.length > 0) return evPositive[0];
+
+    const nearEv = reliable
+      .filter((r) => r.placeProb >= 0.32 && r.placeEv >= -0.12)
+      .sort((a, b) => b.placeEv - a.placeEv || b.placeProb - a.placeProb);
+    return nearEv[0] ?? null;
+  };
+
+  const basesRaw = byPlaceValue
     .filter((r) => {
       const role = roleOf(r);
-      return role === 'BASE_BETON' || role === 'PRIORITE_IA';
+      return role === 'BASE_BETON' || role === 'PRIORITE_IA' || (role === 'VALUE_TROUBLE_FETE' && r.placeProb >= 0.24);
     })
     .slice(0, 3);
-  const basesList = basesRaw.length > 0 ? basesRaw : byPlace.slice(0, 2);
+  const basesList = basesRaw.length >= 2 ? basesRaw : byPlaceValue.slice(0, 3);
 
   const outsidersList = [...race.runners]
     .filter(
@@ -576,16 +609,17 @@ export function buildRaceScenarioBundle(
         !basesList.slice(0, 2).some((b) => b.numPmu === r.numPmu) &&
         r.currentOdds <= 28 &&
         r.placeProb >= 0.14 &&
-        r.signals.daiRisk <= 0.32,
+        r.signals.daiRisk <= 0.32 &&
+        !(r.placeEv < -0.20 && r.winEv < -0.20),
     )
     .sort((a, b) => {
       const scoreA =
-        Math.min(0.4, Math.max(a.winEv, a.placeEv)) +
+        Math.min(0.45, Math.max(a.winEv, a.placeEv)) +
         a.placeProb * 0.65 +
         (a.signals.marketTag === 'STEAMER_TARDIF' ? 0.14 : 0) +
         (a.signals.signalConsensus ?? 50) * 0.002;
       const scoreB =
-        Math.min(0.4, Math.max(b.winEv, b.placeEv)) +
+        Math.min(0.45, Math.max(b.winEv, b.placeEv)) +
         b.placeProb * 0.65 +
         (b.signals.marketTag === 'STEAMER_TARDIF' ? 0.14 : 0) +
         (b.signals.signalConsensus ?? 50) * 0.002;
@@ -613,17 +647,22 @@ export function buildRaceScenarioBundle(
   {
     // Choose runners with best combination of winProb & edge (avoid ultra-low odds < 1.9 where dutching can't clear vigorish)
     const dutchPoolWin = byWin
-      .filter((r) => r.currentOdds >= 2.6 && r.signals.daiRisk <= 0.34)
+      .filter((r) => r.currentOdds >= 2.6 && r.signals.daiRisk <= 0.34 && r.winEv >= -0.14)
       .sort((a, b) => b.winEv + b.winProb * 0.65 - (a.winEv + a.winProb * 0.65))
       .slice(0, maxDutch);
 
     const sumInvWin = dutchPoolWin.reduce((s, r) => s + 1 / r.currentOdds, 0);
     const usePlaceDutch = dutchPoolWin.length < 2 || sumInvWin >= 0.88;
 
+    const placeDutchHealthy = byPlaceValue.filter(
+      (r) => r.estPlaceOdds >= 1.55 && r.signals.daiRisk <= 0.32 && r.placeEv >= -0.18,
+    );
+    const placeDutchFallback = byPlace.filter((r) => r.estPlaceOdds >= 1.6 && r.signals.daiRisk <= 0.3);
     const dutchRunners = usePlaceDutch
-      ? byPlace
-          .filter((r) => r.estPlaceOdds >= 1.6 && r.signals.daiRisk <= 0.3)
-          .slice(0, Math.min(maxDutch, effRunners <= 7 ? 2 : 3))
+      ? (placeDutchHealthy.length >= 2 ? placeDutchHealthy : placeDutchFallback).slice(
+          0,
+          Math.min(maxDutch, effRunners <= 7 ? 2 : 3),
+        )
       : dutchPoolWin;
 
     if (dutchRunners.length >= 2) {
@@ -704,16 +743,20 @@ export function buildRaceScenarioBundle(
   // SCENARIO 2: BOUCLIER RÉGULARITÉ QUOTIDIENNE (Simple Placé + 2sur4 / Couplé Placé)
   // -------------------------------------------------------------------------
   {
-    const base1 = basesList[0];
-    const base2 = basesList[1] || outsidersList[0];
-    const partner3 = basesList[2] || outsidersList[0] || byPlace[2];
+    const simpleAnchor = pickSimplePlaceAnchor(race.runners);
+    const base1 = simpleAnchor || basesList[0];
+    const base2 = basesList.find((b) => b.numPmu !== base1?.numPmu) || outsidersList[0];
+    const partner3 =
+      basesList.find((b) => b.numPmu !== base1?.numPmu && b.numPmu !== base2?.numPmu) ||
+      outsidersList.find((b) => b.numPmu !== base1?.numPmu && b.numPmu !== base2?.numPmu) ||
+      byPlaceValue.find((b) => b.numPmu !== base1?.numPmu && b.numPmu !== base2?.numPmu);
     const shieldLegs: ScenarioLeg[] = [];
 
-    if (base1) {
+    if (simpleAnchor) {
       const l1 = makeLeg(
         race,
         'SIMPLE_PLACE',
-        [base1.numPmu],
+        [simpleAnchor.numPmu],
         Math.max(4, baseUnitBudget * 0.42),
         'Pilier Placé',
         preferFlexi,
@@ -721,11 +764,23 @@ export function buildRaceScenarioBundle(
       if (l1) shieldLegs.push(l1);
     }
 
+    const pickBestExoticCombo = (format: 'COUPLE_PLACE' | 'DEUX_SUR_QUATRE'): number[] | null => {
+      if (!base1 || !base2 || base1.numPmu === base2.numPmu) return null;
+      const pair = [base1.numPmu, base2.numPmu];
+      const mPair = estimateSelectionMetrics(race.runners, format, pair);
+      if (partner3 && partner3.numPmu !== base1.numPmu && partner3.numPmu !== base2.numPmu) {
+        const tri = [base1.numPmu, base2.numPmu, partner3.numPmu];
+        const mTri = estimateSelectionMetrics(race.runners, format, tri);
+        if (mTri && (!mPair || mTri.ev >= mPair.ev - 0.02)) {
+          return tri;
+        }
+      }
+      return pair;
+    };
+
     if (base1 && base2 && base1.numPmu !== base2.numPmu) {
       if (isPmuFormatEligible('COUPLE_PLACE', effRunners, isEventRace)) {
-        const cpSel = partner3 && partner3.numPmu !== base1.numPmu && partner3.numPmu !== base2.numPmu
-          ? [base1.numPmu, base2.numPmu, partner3.numPmu]
-          : [base1.numPmu, base2.numPmu];
+        const cpSel = pickBestExoticCombo('COUPLE_PLACE') || [base1.numPmu, base2.numPmu];
         const l2 = makeLeg(
           race,
           'COUPLE_PLACE',
@@ -748,18 +803,13 @@ export function buildRaceScenarioBundle(
       }
     }
 
-    if (
-      isPmuFormatEligible('DEUX_SUR_QUATRE', effRunners, isEventRace) &&
-      base1 &&
-      base2 &&
-      partner3 &&
-      new Set([base1.numPmu, base2.numPmu, partner3.numPmu]).size === 3
-    ) {
+    if (isPmuFormatEligible('DEUX_SUR_QUATRE', effRunners, isEventRace) && base1 && base2 && base1.numPmu !== base2.numPmu) {
+      const sel24 = pickBestExoticCombo('DEUX_SUR_QUATRE') || [base1.numPmu, base2.numPmu];
       const l3 = makeLeg(
         race,
         'DEUX_SUR_QUATRE',
-        [base1.numPmu, base2.numPmu, partner3.numPmu],
-        Math.max(getMinAllowedStake('DEUX_SUR_QUATRE', 3), baseUnitBudget * 0.30),
+        sel24,
+        Math.max(getMinAllowedStake('DEUX_SUR_QUATRE', sel24.length), baseUnitBudget * 0.30),
         'Filet Top 4',
         preferFlexi,
       );
@@ -866,12 +916,13 @@ export function buildRaceScenarioBundle(
       if (legD) champLegs.push(legD);
     }
 
-    // Add a safety Simple Placé on anchor #1 if champLegs has 1 exotic leg
-    if (anchors[0] && champLegs.length >= 1) {
+    // Add a safety Simple Placé only if a positive or near-EV reliable anchor exists
+    const safetyAnchor = pickSimplePlaceAnchor([anchors[0], ...basesList].filter(Boolean));
+    if (safetyAnchor && champLegs.length >= 1) {
       const safetyLeg = makeLeg(
         race,
         'SIMPLE_PLACE',
-        [anchors[0].numPmu],
+        [safetyAnchor.numPmu],
         Math.max(4, Math.min(10, champLegs[0].stake * 0.5)),
         'Amortisseur Base',
         preferFlexi,
@@ -926,19 +977,21 @@ export function buildRaceScenarioBundle(
   // SCENARIO 4: COUVERTURE ASYMÉTRIQUE BASE × OUTSIDER VALUE (Gros rapports)
   // -------------------------------------------------------------------------
   {
-    const base = basesList[0];
-    const valueOut = outsidersList[0];
+    const base = pickSimplePlaceAnchor(basesList) || basesList[0];
+    const valueOut = outsidersList.find((o) => o.numPmu !== base?.numPmu) || outsidersList[0];
     if (base && valueOut && base.numPmu !== valueOut.numPmu) {
       const asymLegs: ScenarioLeg[] = [];
-      const lBase = makeLeg(
-        race,
-        'SIMPLE_PLACE',
-        [base.numPmu],
-        Math.max(6, baseUnitBudget * 0.45),
-        'Ancre Base',
-        preferFlexi,
-      );
-      if (lBase) asymLegs.push(lBase);
+      if (base.placeEv >= -0.15) {
+        const lBase = makeLeg(
+          race,
+          'SIMPLE_PLACE',
+          [base.numPmu],
+          Math.max(6, baseUnitBudget * 0.45),
+          'Ancre Base',
+          preferFlexi,
+        );
+        if (lBase) asymLegs.push(lBase);
+      }
 
       const lOutWin = makeLeg(
         race,

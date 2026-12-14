@@ -13,7 +13,15 @@ import {
   YAxis,
 } from 'recharts';
 import type { Discipline, TrackRecordSummary } from '../types/turf';
-import { DISCIPLINE_LABELS, FEATURE_LABELS_FR, fmtBrier, fmtEur, fmtInt, fmtPct } from '../lib/api';
+import {
+  DISCIPLINE_LABELS,
+  FEATURE_LABELS_FR,
+  downloadAuditCsv,
+  fmtBrier,
+  fmtEur,
+  fmtInt,
+  fmtPct,
+} from '../lib/api';
 
 interface AuditCalibrationViewProps {
   summary: TrackRecordSummary;
@@ -23,6 +31,7 @@ const DISC_OPTIONS: Discipline[] = ['ATTELE', 'MONTE', 'PLAT', 'OBSTACLE'];
 
 export function AuditCalibrationView({ summary }: AuditCalibrationViewProps) {
   const [selectedDisc, setSelectedDisc] = useState<Discipline>('ATTELE');
+  const [downloadingCsv, setDownloadingCsv] = useState(false);
   const discRow = summary.byDiscipline.find((d) => d.discipline === selectedDisc) || summary.byDiscipline[0];
 
   const weightsData = Object.keys(discRow.winWeights).map((key) => ({
@@ -43,14 +52,22 @@ export function AuditCalibrationView({ summary }: AuditCalibrationViewProps) {
             Platt + Isotonique (PAVA), coefficients L2 séparés et preuves d’horodatage pré-départ
           </p>
         </div>
-        <a
-          href="/api/audit/export.csv"
-          download="turfprob-rv-audit-walkforward.csv"
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+        <button
+          type="button"
+          disabled={downloadingCsv}
+          onClick={async () => {
+            setDownloadingCsv(true);
+            try {
+              await downloadAuditCsv();
+            } finally {
+              setDownloadingCsv(false);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Download className="w-3.5 h-3.5" />
-          Exporter l’audit CSV
-        </a>
+          {downloadingCsv ? 'Export en cours…' : 'Exporter l’audit CSV'}
+        </button>
       </div>
 
       {/* Odds Bracket Before/After Calibration Table */}
@@ -262,7 +279,7 @@ export function AuditCalibrationView({ summary }: AuditCalibrationViewProps) {
             Courbe de fiabilité — Probabilité Placé (placeProb dédié)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 mb-4">
-            Alignement podium Top 3 (ou Top 2 si ≤ 7 partants) sur les 91 454 partants
+            Alignement podium Top 3 (ou Top 2 si ≤ 7 partants) sur {fmtInt(summary.datasetStats.totalRunners)} partants ({fmtInt(summary.datasetStats.evaluatedRaces)} courses évaluées)
           </p>
           <div className="h-64 w-full">
             <ResponsiveContainer width="100%" height="100%">
