@@ -400,6 +400,16 @@ export interface SimulationBetsResponse {
     lastCheckedAt: string | null;
     lastAutoPlacedAt: string | null;
     autoPlacedTodayCount: number;
+    maxDailyAutoStakeEur?: number;
+    todayTotalStake?: number;
+    dailyLimitReached?: boolean;
+    autoLossLimitPct?: number;
+    lossLimitLocked?: boolean;
+    lossLimitBaselineBankroll?: number;
+    lossLimitTriggerFloorEur?: number | null;
+    lossLimitCurrentLossEur?: number;
+    lossLimitTriggeredAt?: string | null;
+    lossLimitResetAt?: string | null;
   };
 }
 
@@ -492,6 +502,12 @@ export async function resetSimulationPortfolio(): Promise<{ ok: boolean }> {
   const res = await handleJson<{ ok: boolean }>(await apiFetch('/api/simulation/reset', { method: 'POST' }));
   emitSimulationMutation({ type: 'RESET_PORTFOLIO', resetAt: new Date().toISOString() });
   return res;
+}
+
+export async function resetSimulationLossLimit(): Promise<SimulationBetsResponse & { ok: boolean }> {
+  return handleJson<SimulationBetsResponse & { ok: boolean }>(
+    await apiFetch('/api/simulation/reset-loss-limit', { method: 'POST' }),
+  );
 }
 
 export async function clearPendingSimulationBets(): Promise<{ ok: boolean; deletedCount: number }> {

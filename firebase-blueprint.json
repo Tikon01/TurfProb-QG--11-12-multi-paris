@@ -74,6 +74,7 @@
           "enum": ["OFFLINE", "INTERNET"]
         },
         "recommendationOpenness": { "type": "number" },
+        "minBetWinProb": { "type": "number" },
         "multiBetMode": {
           "type": "string",
           "enum": ["CONSERVATIVE", "BALANCED", "AGGRESSIVE"]
@@ -86,6 +87,8 @@
         "preferFlexi": { "type": "boolean" },
         "autoValidatePreStart": { "type": "boolean" },
         "autoValidateLeadSeconds": { "type": "number" },
+        "maxDailyAutoStakeEur": { "type": "number" },
+        "autoLossLimitPct": { "type": "number" },
         "configSavedAt": {
           "type": "string",
           "maxLength": 40

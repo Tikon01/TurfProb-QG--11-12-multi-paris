@@ -69,6 +69,7 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
     'QUINTE',
   ],
   recommendationOpenness: 50,
+  minBetWinProb: 0,
   multiBetMode: 'BALANCED',
   dutchingMaxRunners: 3,
   champReduitMaxAssoc: 3,
@@ -78,6 +79,8 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   preferFlexi: true,
   autoValidatePreStart: true,
   autoValidateLeadSeconds: 60,
+  maxDailyAutoStakeEur: 0,
+  autoLossLimitPct: 0,
 };
 
 interface DisciplineModel {

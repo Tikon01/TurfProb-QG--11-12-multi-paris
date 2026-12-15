@@ -241,6 +241,9 @@ export async function loadCloudWorkspace(user: User): Promise<LoadedCloudWorkspa
         ...(typeof raw.recommendationOpenness === 'number'
           ? { recommendationOpenness: raw.recommendationOpenness }
           : {}),
+        ...(typeof raw.minBetWinProb === 'number'
+          ? { minBetWinProb: raw.minBetWinProb }
+          : {}),
         ...(raw.multiBetMode ? { multiBetMode: raw.multiBetMode as EngineConfig['multiBetMode'] } : {}),
         ...(raw.dutchingMaxRunners === 2 || raw.dutchingMaxRunners === 3
           ? { dutchingMaxRunners: raw.dutchingMaxRunners }
@@ -263,6 +266,12 @@ export async function loadCloudWorkspace(user: User): Promise<LoadedCloudWorkspa
           : {}),
         ...(typeof raw.autoValidateLeadSeconds === 'number'
           ? { autoValidateLeadSeconds: raw.autoValidateLeadSeconds }
+          : {}),
+        ...(typeof raw.maxDailyAutoStakeEur === 'number'
+          ? { maxDailyAutoStakeEur: raw.maxDailyAutoStakeEur }
+          : {}),
+        ...(typeof raw.autoLossLimitPct === 'number'
+          ? { autoLossLimitPct: raw.autoLossLimitPct }
           : {}),
       };
     }

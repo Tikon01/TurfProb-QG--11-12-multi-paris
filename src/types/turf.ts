@@ -42,6 +42,7 @@ export interface EngineConfig {
   enabledFormats: BetFormat[];
   pmuPool?: PmuPool;
   recommendationOpenness?: number;
+  minBetWinProb?: number;
   // Multi-Paris & Scenario Optimizer parameters
   multiBetMode?: MultiBetRiskProfile;
   dutchingMaxRunners?: 2 | 3;
@@ -52,6 +53,8 @@ export interface EngineConfig {
   preferFlexi?: boolean;
   autoValidatePreStart?: boolean;
   autoValidateLeadSeconds?: number;
+  maxDailyAutoStakeEur?: number;
+  autoLossLimitPct?: number;
 }
 
 export type TacticalRole =

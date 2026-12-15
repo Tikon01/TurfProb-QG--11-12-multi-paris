@@ -5,12 +5,15 @@ import {
   ArrowUp,
   ArrowUpDown,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Info,
   Layers,
   Minus,
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -45,6 +48,7 @@ import {
   placeRecommendedBetsForRace,
   placeScenarioInSimulation,
   placeSimulationBet,
+  resetSimulationLossLimit,
   resetSimulationPortfolio,
   restoreSimulationBets,
   saveEngineConfig,
@@ -388,6 +392,8 @@ export function SimulatorView({
   const [raceScenarios, setRaceScenarios] = useState<MultiBetScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
   const [placingScenarioId, setPlacingScenarioId] = useState<string | null>(null);
+  const [scenariosExpanded, setScenariosExpanded] = useState(false);
+  const [resettingLossLimit, setResettingLossLimit] = useState(false);
   const scenariosSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [sortKey, setSortKey] = useState<SortKey>('createdAt');
@@ -518,7 +524,19 @@ export function SimulatorView({
               ? localBets.filter((b) => !b.createdAt || Date.parse(b.createdAt) > resetMs)
               : localBets;
           const serverIds = new Set(effectiveSimRes.bets.map((b) => b.id));
-          if (eligibleLocal.some((b) => !serverIds.has(b.id))) {
+          const serverSigs = new Set(
+            effectiveSimRes.bets.map((b) => {
+              const rk = typeof b.raceKey === 'string' ? b.raceKey.trim().toUpperCase() : '';
+              return `${rk || b.raceId}|${betSignature(b.betFormat, b.selection)}`;
+            }),
+          );
+          if (
+            eligibleLocal.some((b) => {
+              if (serverIds.has(b.id)) return false;
+              const rk = typeof b.raceKey === 'string' ? b.raceKey.trim().toUpperCase() : '';
+              return !serverSigs.has(`${rk || b.raceId}|${betSignature(b.betFormat, b.selection)}`);
+            })
+          ) {
             const restored = await restoreSimulationBets(eligibleLocal).catch(() => null);
             if (restored && seqAtStart === betMutationSeqRef.current) {
               effectiveSimRes = restored;
@@ -562,11 +580,23 @@ export function SimulatorView({
           setRaceDetail(null);
         }
 
-        const openRecommendedItems = recTodayRes.items.filter((r) => !r.isFinished);
+        const now = Date.now();
+        const openRecommendedItems = recTodayRes.items.filter((r) => {
+          if (r.isFinished) return false;
+          const startMs = Date.parse(r.startTime);
+          return !Number.isFinite(startMs) || startMs > now;
+        });
         const details = await Promise.all(
           openRecommendedItems.map((r) => fetchRaceDetail(r.raceId, false).catch(() => null)),
         );
-        setRecommendedRaceDetails(details.filter((d): d is RaceDetail => d !== null && !d.isFinished));
+        const nowAfter = Date.now();
+        setRecommendedRaceDetails(
+          details.filter((d): d is RaceDetail => {
+            if (d === null || d.isFinished) return false;
+            const startMs = Date.parse(d.startTime);
+            return !Number.isFinite(startMs) || startMs > nowAfter;
+          }),
+        );
       } catch {
         // ignore initial error
       } finally {
@@ -739,13 +769,21 @@ export function SimulatorView({
   }, [raceDetail]);
 
   const placedSignaturesByRace = useMemo(() => {
-    const map = new Map<number, Set<string>>();
+    const byId = new Map<number, Set<string>>();
+    const byKey = new Map<string, Set<string>>();
     for (const b of simData?.bets || []) {
-      const set = map.get(b.raceId) || new Set<string>();
-      set.add(betSignature(b.betFormat, b.selection));
-      map.set(b.raceId, set);
+      const sig = betSignature(b.betFormat, b.selection);
+      const idSet = byId.get(b.raceId) || new Set<string>();
+      idSet.add(sig);
+      byId.set(b.raceId, idSet);
+      const rk = typeof b.raceKey === 'string' ? b.raceKey.trim().toUpperCase() : '';
+      if (rk) {
+        const keySet = byKey.get(rk) || new Set<string>();
+        keySet.add(sig);
+        byKey.set(rk, keySet);
+      }
     }
-    return map;
+    return { byId, byKey };
   }, [simData?.bets]);
 
   const raceBettingStatus = useMemo(
@@ -786,6 +824,11 @@ export function SimulatorView({
 
     for (const d of recommendedRaceDetails) {
       if (d.isFinished) continue;
+      const startMs = Date.parse(d.startTime);
+      if (Number.isFinite(startMs) && startMs <= nowMs) continue;
+      const status = getRaceBettingStatus(d, nowMs);
+      if (!status.allowed) continue;
+
       const eff = Math.min(d.runnersCount || d.runners.length, d.runners.length);
       const runnerNums = d.runners.map((r) => r.numPmu);
       const validTickets = d.tickets.filter(
@@ -800,20 +843,24 @@ export function SimulatorView({
           }).valid,
       );
       if (validTickets.length === 0) continue;
-      const placedSet = placedSignaturesByRace.get(d.raceId) || new Set<string>();
-      const bets = validTickets.map((t) => ({
-        format: t.format,
-        label: getDisplayFormatLabel(t.format, eff),
-        selection: t.selection,
-        stake: t.recommendedStake,
-        ev: t.ev,
-        estOdds: t.estOdds,
-        modelProb: t.modelProb,
-        reason: buildRecommendationReason(t, d),
-        alreadyPlaced: placedSet.has(betSignature(t.format, t.selection)),
-      }));
+      const rk = typeof d.raceKey === 'string' ? d.raceKey.trim().toUpperCase() : '';
+      const placedSetByKey = rk ? placedSignaturesByRace.byKey.get(rk) : undefined;
+      const placedSetById = placedSignaturesByRace.byId.get(d.raceId);
+      const bets = validTickets.map((t) => {
+        const sig = betSignature(t.format, t.selection);
+        return {
+          format: t.format,
+          label: getDisplayFormatLabel(t.format, eff),
+          selection: t.selection,
+          stake: t.recommendedStake,
+          ev: t.ev,
+          estOdds: t.estOdds,
+          modelProb: t.modelProb,
+          reason: buildRecommendationReason(t, d),
+          alreadyPlaced: Boolean(placedSetByKey?.has(sig) || placedSetById?.has(sig)),
+        };
+      });
       const remaining = bets.filter((b) => !b.alreadyPlaced);
-      const status = getRaceBettingStatus(d, nowMs);
       rows.push({
         race: d,
         bets,
@@ -1064,6 +1111,16 @@ export function SimulatorView({
       setFeedback(raceBettingStatus.reason || 'Mises fermées : le départ de la course est atteint.');
       return;
     }
+    const sig = betSignature(betFormat, selectedNums);
+    const rk = typeof raceDetail.raceKey === 'string' ? raceDetail.raceKey.trim().toUpperCase() : '';
+    const alreadyPlaced = Boolean(
+      (rk && placedSignaturesByRace.byKey.get(rk)?.has(sig)) ||
+        placedSignaturesByRace.byId.get(raceDetail.raceId)?.has(sig),
+    );
+    if (alreadyPlaced) {
+      setFeedback('Ce pari existe déjà sur cette course (doublon interdit, même si la mise ou la cote change).');
+      return;
+    }
     setSubmitting(true);
     setFeedback(null);
     betMutationSeqRef.current++;
@@ -1159,6 +1216,26 @@ export function SimulatorView({
     setFeedback(null);
     setRecFeedback(null);
     await loadAll();
+  };
+
+  const handleResetLossLimit = async () => {
+    setResettingLossLimit(true);
+    setRecFeedback(null);
+    try {
+      const updated = await resetSimulationLossLimit();
+      setSimData(updated);
+      setRecFeedback({
+        type: 'ok',
+        text: `Seuil de perte réinitialisé sur le portefeuille actuel (${updated.wallet.currentBankroll.toFixed(2)} €). Les mises automatiques sont de nouveau autorisées.`,
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de réinitialiser le seuil de perte.',
+      });
+    } finally {
+      setResettingLossLimit(false);
+    }
   };
 
   const toggleSort = (key: SortKey) => {
@@ -1357,27 +1434,43 @@ export function SimulatorView({
               <button
                 type="button"
                 onClick={() => void handleResetWallet()}
-                className="px-3 py-1 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded cursor-pointer"
+                className="px-3 py-1 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded cursor-pointer whitespace-nowrap"
               >
                 Confirmer
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmReset(false)}
-                className="px-2.5 py-1 text-xs text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                className="px-2.5 py-1 text-xs text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer whitespace-nowrap"
               >
                 Annuler
               </button>
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmReset(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-slate-400 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Réinitialiser à 200 €
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmReset(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-slate-400 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Réinitialiser à 200 €
+              </button>
+              <button
+                type="button"
+                disabled={resettingLossLimit}
+                onClick={() => void handleResetLossLimit()}
+                title="Réinitialise le verrouillage automatique lié au seuil de perte sur votre portefeuille actuel"
+                className={`inline-flex items-center gap-2 px-4 py-2 text-xs rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 text-white border ${
+                  simData.autoBetting?.lossLimitLocked
+                    ? 'bg-rose-700 hover:bg-rose-800 border-rose-800 font-semibold ring-2 ring-rose-300 dark:ring-rose-800'
+                    : 'bg-rose-600 hover:bg-rose-700 border-rose-600 font-medium'
+                }`}
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                {resettingLossLimit ? 'Reset...' : 'Reset seuil perte'}
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -1666,11 +1759,23 @@ export function SimulatorView({
             />
             <span>Validation auto des paris recommandés à &lt; {autoBetLeadSec} s du départ</span>
           </label>
-          <span className="font-mono-num text-[11px] text-slate-600 dark:text-slate-400">
-            {autoBetEnabled
-              ? `Actif côté serveur (T-${autoBetLeadSec}s à T-2s, même page fermée)${autoPlacedTodayCount > 0 ? ` · ${autoPlacedTodayCount} validé${autoPlacedTodayCount > 1 ? 's' : ''} auto aujourd’hui` : ''}`
-              : 'Désactivé · Validation manuelle uniquement'}
-          </span>
+          <div className="flex flex-wrap items-center gap-3 font-mono-num text-[11px]">
+            {simData.autoBetting?.lossLimitLocked ? (
+              <span className="text-rose-700 dark:text-rose-400 font-semibold">
+                Mises auto bloquées (seuil perte {Math.round((simData.autoBetting.autoLossLimitPct ?? 0) * 100)} % atteint · cliquez « Reset seuil perte »)
+              </span>
+            ) : simData.autoBetting?.dailyLimitReached ? (
+              <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                Plafond quotidien atteint ({simData.autoBetting.todayTotalStake?.toFixed(2)} € / {simData.autoBetting.maxDailyAutoStakeEur?.toFixed(0)} €)
+              </span>
+            ) : (
+              <span className="text-slate-600 dark:text-slate-400">
+                {autoBetEnabled
+                  ? `Actif côté serveur (T-${autoBetLeadSec}s à T-2s, même page fermée)${autoPlacedTodayCount > 0 ? ` · ${autoPlacedTodayCount} validé${autoPlacedTodayCount > 1 ? 's' : ''} auto aujourd’hui` : ''}${(simData.autoBetting?.maxDailyAutoStakeEur ?? 0) > 0 ? ` · Jour ${(simData.autoBetting?.todayTotalStake ?? 0).toFixed(0)}/${simData.autoBetting?.maxDailyAutoStakeEur?.toFixed(0)} €` : ''}`
+                  : 'Désactivé · Validation manuelle uniquement'}
+              </span>
+            )}
+          </div>
         </div>
 
         {recFeedback && (
@@ -1687,7 +1792,7 @@ export function SimulatorView({
 
         {recommendedRows.length === 0 ? (
           <div className="px-6 py-6 text-xs text-slate-500 dark:text-slate-400">
-            Aucune course récente ne réunit actuellement les seuils stricts d’espérance positive (EV +) conformes aux
+            Aucune course à venir ne réunit actuellement les seuils stricts d’espérance positive (EV +) conformes aux
             règles PMU. Composez un ticket personnalisé ci-dessous.
           </div>
         ) : (
@@ -2433,13 +2538,18 @@ export function SimulatorView({
         </form>
       </div>
 
-      {/* 1-Click Multi-Bet Scenarios for Selected Race */}
+      {/* 1-Click Multi-Bet Scenarios for Selected Race (Collapsed by default) */}
       {raceDetail && (
         <div
           ref={scenariosSectionRef}
           className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
         >
-          <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setScenariosExpanded((prev) => !prev)}
+            className="w-full px-6 py-4 text-left flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
+            aria-expanded={scenariosExpanded}
+          >
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 <Layers className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
@@ -2450,72 +2560,90 @@ export function SimulatorView({
                 {raceDetail.title} · Départ {fmtTimeShort(raceDetail.startTime)} · Mises proportionnées à votre solde disponible ({wallet.availableBalance.toFixed(2)} €).
               </p>
             </div>
-            <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400 shrink-0">
-              {loadingScenarios
-                ? 'Calcul des scénarios...'
-                : `${raceScenarios.length} scénario${raceScenarios.length > 1 ? 's' : ''} optimisé${raceScenarios.length > 1 ? 's' : ''}`}
-            </span>
-          </div>
-          {loadingScenarios ? (
-            <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
-              Calcul Monte-Carlo Plackett-Luce des scénarios multi-paris pour R{raceDetail.reunionNum}C
-              {raceDetail.courseNum} {raceDetail.hippodrome}...
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+                {loadingScenarios
+                  ? 'Calcul des scénarios...'
+                  : `${raceScenarios.length} scénario${raceScenarios.length > 1 ? 's' : ''} optimisé${raceScenarios.length > 1 ? 's' : ''}`}
+              </span>
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap">
+                {scenariosExpanded ? (
+                  <>
+                    Réduire <ChevronUp className="w-3.5 h-3.5" />
+                  </>
+                ) : (
+                  <>
+                    Déployer <ChevronDown className="w-3.5 h-3.5" />
+                  </>
+                )}
+              </span>
             </div>
-          ) : raceScenarios.length === 0 ? (
-            <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
-              Aucun scénario combiné ne dépasse le seuil de probabilité configuré pour R{raceDetail.reunionNum}C
-              {raceDetail.courseNum} {raceDetail.hippodrome} ({effectiveRunnersCount} partants).
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
-              {raceScenarios.map((sc) => {
-                const busy = placingScenarioId === sc.id || submitting;
-                return (
-                  <div key={sc.id} className="p-5 flex flex-col justify-between gap-3 border-b lg:border-b-0 border-slate-100 dark:border-slate-800">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {sc.title}
-                        </span>
-                        <span className="text-xs font-mono-num font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
-                          P(≥1 gain) {(sc.hitAnyProb * 100).toFixed(1)} % · ROI {sc.expectedRoiPct >= 0 ? '+' : ''}
-                          {sc.expectedRoiPct.toFixed(1)} %
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">{sc.subtitle}</p>
-                      <div className="text-xs font-mono-num text-slate-700 dark:text-slate-300 space-y-0.5 pt-1">
-                        {sc.legs.map((l, idx) => (
-                          <div key={`${sc.id}-${idx}`} className="flex items-center justify-between gap-2">
-                            <span className="truncate">
-                              {FORMAT_LABELS[l.format] || l.format} ({l.selection.map((n) => `#${n}`).join('-')})
+          </button>
+
+          {scenariosExpanded && (
+            <div className="border-t border-slate-200 dark:border-slate-800">
+              {loadingScenarios ? (
+                <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
+                  Calcul Monte-Carlo Plackett-Luce des scénarios multi-paris pour R{raceDetail.reunionNum}C
+                  {raceDetail.courseNum} {raceDetail.hippodrome}...
+                </div>
+              ) : raceScenarios.length === 0 ? (
+                <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
+                  Aucun scénario combiné ne dépasse le seuil de probabilité configuré pour R{raceDetail.reunionNum}C
+                  {raceDetail.courseNum} {raceDetail.hippodrome} ({effectiveRunnersCount} partants).
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+                  {raceScenarios.map((sc) => {
+                    const busy = placingScenarioId === sc.id || submitting;
+                    return (
+                      <div key={sc.id} className="p-5 flex flex-col justify-between gap-3 border-b lg:border-b-0 border-slate-100 dark:border-slate-800">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              {sc.title}
                             </span>
-                            <span className="shrink-0 text-slate-600 dark:text-slate-400">
-                              {l.stake.toFixed(2)} € → {l.potentialPayout.toFixed(1)} €
+                            <span className="text-xs font-mono-num font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+                              P(≥1 gain) {(sc.hitAnyProb * 100).toFixed(1)} % · ROI {sc.expectedRoiPct >= 0 ? '+' : ''}
+                              {sc.expectedRoiPct.toFixed(1)} %
                             </span>
                           </div>
-                        ))}
+                          <p className="text-xs text-slate-500 dark:text-slate-400">{sc.subtitle}</p>
+                          <div className="text-xs font-mono-num text-slate-700 dark:text-slate-300 space-y-0.5 pt-1">
+                            {sc.legs.map((l, idx) => (
+                              <div key={`${sc.id}-${idx}`} className="flex items-center justify-between gap-2">
+                                <span className="truncate">
+                                  {FORMAT_LABELS[l.format] || l.format} ({l.selection.map((n) => `#${n}`).join('-')})
+                                </span>
+                                <span className="shrink-0 text-slate-600 dark:text-slate-400">
+                                  {l.stake.toFixed(2)} € → {l.potentialPayout.toFixed(1)} €
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                          <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+                            P(Net ≥ 0) {(sc.breakEvenProb * 100).toFixed(0)} % · Total {sc.totalStake.toFixed(0)} €
+                          </span>
+                          <button
+                            type="button"
+                            disabled={!raceBettingStatus.allowed || busy || wallet.availableBalance < 2}
+                            onClick={() => void handleSimulateRaceScenario(sc)}
+                            className="px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-600 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            {placingScenarioId === sc.id
+                              ? 'Envoi...'
+                              : raceBettingStatus.allowed
+                                ? 'Simuler ce scénario'
+                                : 'Mises fermées'}
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
-                      <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
-                        P(Net ≥ 0) {(sc.breakEvenProb * 100).toFixed(0)} % · Total {sc.totalStake.toFixed(0)} €
-                      </span>
-                      <button
-                        type="button"
-                        disabled={!raceBettingStatus.allowed || busy || wallet.availableBalance < 2}
-                        onClick={() => void handleSimulateRaceScenario(sc)}
-                        className="px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-600 rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        {placingScenarioId === sc.id
-                          ? 'Envoi...'
-                          : raceBettingStatus.allowed
-                            ? 'Simuler ce scénario'
-                            : 'Mises fermées'}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>

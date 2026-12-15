@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, RotateCcw, Save } from 'lucide-react';
 import type { BetFormat, EngineConfig, MultiBetRiskProfile, TrackRecordSummary } from '../types/turf';
 import {
+  fetchSimulationBets,
   FORMAT_LABELS,
   fmtBrier,
   fmtEur,
@@ -54,11 +55,30 @@ export function WalkForwardLabView({
     () => summary.configSavedAt ?? loadLocalEngineConfig()?.savedAt ?? null,
   );
   const [error, setError] = useState<string | null>(null);
+  const [simWalletBankroll, setSimWalletBankroll] = useState<number>(200);
+  const [simLossLocked, setSimLossLocked] = useState<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveSeqRef = useRef(0);
   const pendingSaveRef = useRef(false);
   const latestDraftRef = useRef<EngineConfig>(config);
   const onConfigDraftSavedRef = useRef(onConfigDraftSaved);
+
+  useEffect(() => {
+    let active = true;
+    void fetchSimulationBets()
+      .then((res) => {
+        if (!active) return;
+        const bk = res?.wallet?.currentBankroll;
+        if (typeof bk === 'number' && Number.isFinite(bk) && bk > 0) {
+          setSimWalletBankroll(bk);
+        }
+        setSimLossLocked(Boolean(res?.autoBetting?.lossLimitLocked));
+      })
+      .catch(() => null);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     onConfigDraftSavedRef.current = onConfigDraftSaved;
@@ -459,6 +479,67 @@ export function WalkForwardLabView({
               </div>
             </div>
 
+            <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                  Seuil min de probabilité de victoire du pari
+                </span>
+                <span className="font-mono-num font-semibold text-teal-800 dark:text-teal-300">
+                  {Math.round((config.minBetWinProb ?? 0) * 100)} % ·{' '}
+                  {(config.minBetWinProb ?? 0) <= 0.001
+                    ? 'Filtre off'
+                    : (config.minBetWinProb ?? 0) < 0.15
+                      ? 'Souple'
+                      : (config.minBetWinProb ?? 0) <= 0.25
+                        ? 'Recommandé (Équilibre)'
+                        : 'Sélectif (Haute réussite)'}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.75}
+                step={0.01}
+                value={config.minBetWinProb ?? 0}
+                onChange={(e) =>
+                  updateConfig((p) => ({
+                    ...p,
+                    minBetWinProb: Number(Number(e.target.value).toFixed(2)),
+                  }))
+                }
+                className="w-full accent-teal-700 cursor-pointer"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Exige une probabilité modèle minimale sur chaque ticket avant sélection (Simple, Couplé, 2sur4, Trio, Multi…).
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {(
+                    [
+                      [0, '0% (Off)'],
+                      [0.15, '15%'],
+                      [0.25, '25%'],
+                      [0.35, '35%'],
+                      [0.5, '50%'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => updateConfig((p) => ({ ...p, minBetWinProb: val }))}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded border cursor-pointer transition-colors whitespace-nowrap ${
+                        Math.abs((config.minBetWinProb ?? 0) - val) < 0.005
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             <div>
               <div className="flex justify-between text-xs mb-1">
                 <span className="font-medium text-slate-700 dark:text-slate-300">Fraction de Kelly (α)</span>
@@ -599,6 +680,141 @@ export function WalkForwardLabView({
           </div>
         </section>
       </div>
+
+      {/* Section: Limites de mise automatique */}
+      <section className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Limites de mise
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Garde-fous stricts appliqués aux validations automatiques (&lt; 1 min du départ) sur le portefeuille de simulation (actuellement {fmtEur(simWalletBankroll)}).
+            </p>
+          </div>
+          {simLossLocked && (
+            <span className="text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap">
+              Seuil de perte atteint · Mises auto bloquées (reset dans Simulateur)
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Mise max quotidienne (€) */}
+          <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-800 dark:text-slate-200">
+                Mise max quotidienne
+              </span>
+              <span className="font-mono-num font-bold text-slate-900 dark:text-slate-100">
+                {(config.maxDailyAutoStakeEur ?? 0) <= 0
+                  ? 'Illimitée (0 €)'
+                  : `${Math.round(config.maxDailyAutoStakeEur ?? 0)} € / jour`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={200}
+              step={5}
+              value={Math.min(200, Math.max(0, Math.round(config.maxDailyAutoStakeEur ?? 0)))}
+              onChange={(e) =>
+                updateConfig((p) => ({
+                  ...p,
+                  maxDailyAutoStakeEur: Math.max(0, Math.round(Number(e.target.value))),
+                }))
+              }
+              className="w-full accent-teal-700 cursor-pointer"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Plafond journalier en € empêchant les mises automatiques de dépasser ce montant cumulé sur la journée.
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {(
+                  [
+                    [0, 'Illimitée'],
+                    [20, '20 €'],
+                    [40, '40 €'],
+                    [60, '60 €'],
+                    [100, '100 €'],
+                  ] as const
+                ).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => updateConfig((p) => ({ ...p, maxDailyAutoStakeEur: val }))}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded border cursor-pointer transition-colors whitespace-nowrap ${
+                      Math.abs((config.maxDailyAutoStakeEur ?? 0) - val) < 0.5
+                        ? 'bg-teal-700 text-white border-teal-700'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Limite perte (% portefeuille actuel de simulation) */}
+          <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-800 dark:text-slate-200">
+                Limite perte (% portefeuille simulation)
+              </span>
+              <span className="font-mono-num font-bold text-slate-900 dark:text-slate-100">
+                {(config.autoLossLimitPct ?? 0) <= 0
+                  ? 'Désactivée (0 %)'
+                  : `${Math.round((config.autoLossLimitPct ?? 0) * 100)} % (-${fmtEur(simWalletBankroll * (config.autoLossLimitPct ?? 0))})`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={0.6}
+              step={0.01}
+              value={Math.min(0.6, Math.max(0, Number((config.autoLossLimitPct ?? 0).toFixed(2))))}
+              onChange={(e) =>
+                updateConfig((p) => ({
+                  ...p,
+                  autoLossLimitPct: Number(Number(e.target.value).toFixed(2)),
+                }))
+              }
+              className="w-full accent-teal-700 cursor-pointer"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Si les pertes réelles atteignent ce % du portefeuille actuel, toute mise auto est bloquée jusqu’au clic sur « Reset seuil perte ».
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {(
+                  [
+                    [0, 'Off'],
+                    [0.1, '10 %'],
+                    [0.15, '15 %'],
+                    [0.2, '20 %'],
+                    [0.3, '30 %'],
+                  ] as const
+                ).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => updateConfig((p) => ({ ...p, autoLossLimitPct: val }))}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded border cursor-pointer transition-colors whitespace-nowrap ${
+                      Math.abs((config.autoLossLimitPct ?? 0) - val) < 0.005
+                        ? 'bg-teal-700 text-white border-teal-700'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Section 3: Multi-Paris, Dutching & Gestion de Risque Quotidien */}
       <section className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 p-6 space-y-5">

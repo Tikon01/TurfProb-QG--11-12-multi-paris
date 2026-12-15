@@ -59,10 +59,11 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'l2Lambda', 'learningRate', 'calibrationMode', 'kellyFraction',
           'minEvWin', 'minEvPlace', 'minEvExotic', 'maxStakePct', 'bankroll',
-          'enabledFormats', 'pmuPool', 'recommendationOpenness', 'multiBetMode',
+          'enabledFormats', 'pmuPool', 'recommendationOpenness', 'minBetWinProb', 'multiBetMode',
           'dutchingMaxRunners', 'champReduitMaxAssoc', 'minScenarioHitProb',
           'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
           'autoValidatePreStart', 'autoValidateLeadSeconds',
+          'maxDailyAutoStakeEur', 'autoLossLimitPct',
           'configSavedAt', 'userCustomized', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string
@@ -89,6 +90,7 @@ service cloud.firestore {
         ])
         && (!('pmuPool' in data) || data.pmuPool in ['OFFLINE', 'INTERNET'])
         && (!('recommendationOpenness' in data) || (data.recommendationOpenness is number && data.recommendationOpenness >= 0 && data.recommendationOpenness <= 100))
+        && (!('minBetWinProb' in data) || (data.minBetWinProb is number && data.minBetWinProb >= 0 && data.minBetWinProb <= 0.75))
         && (!('multiBetMode' in data) || data.multiBetMode in ['CONSERVATIVE', 'BALANCED', 'AGGRESSIVE'])
         && (!('dutchingMaxRunners' in data) || data.dutchingMaxRunners in [2, 3])
         && (!('champReduitMaxAssoc' in data) || data.champReduitMaxAssoc in [2, 3, 4])
@@ -98,6 +100,8 @@ service cloud.firestore {
         && (!('preferFlexi' in data) || data.preferFlexi is bool)
         && (!('autoValidatePreStart' in data) || data.autoValidatePreStart is bool)
         && (!('autoValidateLeadSeconds' in data) || (data.autoValidateLeadSeconds is number && data.autoValidateLeadSeconds >= 10 && data.autoValidateLeadSeconds <= 600))
+        && (!('maxDailyAutoStakeEur' in data) || (data.maxDailyAutoStakeEur is number && data.maxDailyAutoStakeEur >= 0 && data.maxDailyAutoStakeEur <= 10000))
+        && (!('autoLossLimitPct' in data) || (data.autoLossLimitPct is number && data.autoLossLimitPct >= 0 && data.autoLossLimitPct <= 0.8))
         && data.configSavedAt is string && data.configSavedAt.size() <= 40
         && data.userCustomized is bool
         && data.createdAt is timestamp
@@ -203,10 +207,11 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'l2Lambda', 'learningRate', 'calibrationMode', 'kellyFraction',
             'minEvWin', 'minEvPlace', 'minEvExotic', 'maxStakePct', 'bankroll',
-            'enabledFormats', 'pmuPool', 'recommendationOpenness', 'multiBetMode',
+            'enabledFormats', 'pmuPool', 'recommendationOpenness', 'minBetWinProb', 'multiBetMode',
             'dutchingMaxRunners', 'champReduitMaxAssoc', 'minScenarioHitProb',
             'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
             'autoValidatePreStart', 'autoValidateLeadSeconds',
+            'maxDailyAutoStakeEur', 'autoLossLimitPct',
             'configSavedAt', 'userCustomized', 'updatedAt'
           ]);
 

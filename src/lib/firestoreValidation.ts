@@ -89,6 +89,7 @@ export interface SanitizedEngineSettingsPayload {
   enabledFormats: BetFormat[];
   pmuPool?: 'OFFLINE' | 'INTERNET';
   recommendationOpenness?: number;
+  minBetWinProb?: number;
   multiBetMode?: 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE';
   dutchingMaxRunners?: 2 | 3;
   champReduitMaxAssoc?: 2 | 3 | 4;
@@ -98,6 +99,8 @@ export interface SanitizedEngineSettingsPayload {
   preferFlexi?: boolean;
   autoValidatePreStart?: boolean;
   autoValidateLeadSeconds?: number;
+  maxDailyAutoStakeEur?: number;
+  autoLossLimitPct?: number;
   configSavedAt: string;
   userCustomized: boolean;
 }
@@ -139,6 +142,9 @@ export function sanitizeEngineSettingsForFirestore(
   if (typeof cfg.recommendationOpenness === 'number' && Number.isFinite(cfg.recommendationOpenness)) {
     out.recommendationOpenness = clampNum(cfg.recommendationOpenness, 0, 100, 50);
   }
+  if (typeof cfg.minBetWinProb === 'number' && Number.isFinite(cfg.minBetWinProb)) {
+    out.minBetWinProb = Number(clampNum(cfg.minBetWinProb, 0, 0.75, 0).toFixed(2));
+  }
   if (cfg.multiBetMode === 'CONSERVATIVE' || cfg.multiBetMode === 'BALANCED' || cfg.multiBetMode === 'AGGRESSIVE') {
     out.multiBetMode = cfg.multiBetMode;
   }
@@ -165,6 +171,12 @@ export function sanitizeEngineSettingsForFirestore(
   }
   if (typeof cfg.autoValidateLeadSeconds === 'number' && Number.isFinite(cfg.autoValidateLeadSeconds)) {
     out.autoValidateLeadSeconds = clampNum(cfg.autoValidateLeadSeconds, 10, 600, 60);
+  }
+  if (typeof cfg.maxDailyAutoStakeEur === 'number' && Number.isFinite(cfg.maxDailyAutoStakeEur)) {
+    out.maxDailyAutoStakeEur = Math.round(clampNum(cfg.maxDailyAutoStakeEur, 0, 10000, 0));
+  }
+  if (typeof cfg.autoLossLimitPct === 'number' && Number.isFinite(cfg.autoLossLimitPct)) {
+    out.autoLossLimitPct = Number(clampNum(cfg.autoLossLimitPct, 0, 0.8, 0).toFixed(2));
   }
 
   return out;

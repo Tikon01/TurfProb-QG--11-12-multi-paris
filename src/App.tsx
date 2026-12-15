@@ -92,7 +92,7 @@ const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof BarChart3 }> =
   { key: 'races', label: 'Courses & Pronostics', icon: Flag },
   { key: 'audit', label: 'Audit & Calibration', icon: Scale },
   { key: 'lab', label: 'Moteur Walk-Forward', icon: SlidersHorizontal },
-  { key: 'simulator', label: 'Simulateur Kelly', icon: Calculator },
+  { key: 'simulator', label: 'Simulateur', icon: Calculator },
   { key: 'sql', label: 'Base SQL V2', icon: Database },
 ];
 
@@ -248,9 +248,21 @@ export default function App() {
           effectiveResetMs > 0 ? new Date(effectiveResetMs).toISOString() : null;
 
         const serverIds = new Set(sim.bets.map((b) => b.id));
-        const missingOnServer = cloud.bets.filter(
-          (b) => !serverIds.has(b.id) && (effectiveResetMs === 0 || Date.parse(b.createdAt) > effectiveResetMs),
-        );
+        const sigOf = (b: { raceKey?: string; raceId?: number; betFormat: string; selection: number[] }) => {
+          const ordered = b.betFormat === 'COUPLE_ORDRE' || b.betFormat === 'TRIO_ORDRE' || b.betFormat === 'TIERCE' || b.betFormat === 'QUARTE_PLUS' || b.betFormat === 'SUPER4';
+          const nums = ordered ? [...b.selection] : [...b.selection].sort((x, y) => x - y);
+          const rk = (b.raceKey || '').trim().toUpperCase() || String(b.raceId || '');
+          return `${rk}|${b.betFormat}|${nums.join('-')}`;
+        };
+        const serverSigs = new Set(sim.bets.map(sigOf));
+        const missingOnServer = cloud.bets.filter((b) => {
+          if (serverIds.has(b.id)) return false;
+          if (effectiveResetMs > 0 && Date.parse(b.createdAt) <= effectiveResetMs) return false;
+          const sig = sigOf(b);
+          if (serverSigs.has(sig)) return false;
+          serverSigs.add(sig);
+          return true;
+        });
 
         let mergedBets = sim.bets;
         if (missingOnServer.length > 0) {
@@ -445,7 +457,20 @@ export default function App() {
               ? localBets.filter((b) => !b.createdAt || Date.parse(b.createdAt) > resetMs)
               : localBets;
           const serverIds = new Set(sim.bets.map((b) => b.id));
-          const missingOnServer = eligibleLocal.filter((b) => !serverIds.has(b.id));
+          const sigOf = (b: { raceKey?: string; raceId?: number; betFormat: string; selection: number[] }) => {
+            const ordered = b.betFormat === 'COUPLE_ORDRE' || b.betFormat === 'TRIO_ORDRE' || b.betFormat === 'TIERCE' || b.betFormat === 'QUARTE_PLUS' || b.betFormat === 'SUPER4';
+            const nums = ordered ? [...b.selection] : [...b.selection].sort((x, y) => x - y);
+            const rk = (b.raceKey || '').trim().toUpperCase() || String(b.raceId || '');
+            return `${rk}|${b.betFormat}|${nums.join('-')}`;
+          };
+          const serverSigs = new Set(sim.bets.map(sigOf));
+          const missingOnServer = eligibleLocal.filter((b) => {
+            if (serverIds.has(b.id)) return false;
+            const sig = sigOf(b);
+            if (serverSigs.has(sig)) return false;
+            serverSigs.add(sig);
+            return true;
+          });
           if (missingOnServer.length > 0) {
             const restored = await restoreSimulationBets(eligibleLocal);
             if (restored.bets.length > 0 || resetMs > 0) {
@@ -537,15 +562,20 @@ export default function App() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.key;
+            const isSim = item.key === 'simulator';
             return (
               <button
                 key={item.key}
                 type="button"
                 onClick={() => setActiveTab(item.key)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm rounded-md transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 font-semibold'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100 font-medium'
+                className={`w-full flex items-center gap-2.5 px-3 rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  isSim
+                    ? active
+                      ? 'py-2.5 text-sm font-bold bg-emerald-700 text-white border border-emerald-700 shadow-sm'
+                      : 'py-2.5 text-sm font-bold bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-950/80'
+                    : active
+                      ? 'py-2 text-sm bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 font-semibold'
+                      : 'py-2 text-sm text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100 font-medium'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
@@ -697,6 +727,7 @@ export default function App() {
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.key;
+                const isSim = item.key === 'simulator';
                 return (
                   <button
                     key={item.key}
@@ -705,10 +736,14 @@ export default function App() {
                       setActiveTab(item.key);
                       setMobileMenuOpen(false);
                     }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm rounded-md ${
-                      active
-                        ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 font-semibold'
-                        : 'text-slate-600 dark:text-slate-400 font-medium'
+                    className={`w-full flex items-center gap-2.5 px-3 rounded-md whitespace-nowrap ${
+                      isSim
+                        ? active
+                          ? 'py-2.5 text-sm font-bold bg-emerald-700 text-white border border-emerald-700'
+                          : 'py-2.5 text-sm font-bold bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700'
+                        : active
+                          ? 'py-2 text-sm bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 font-semibold'
+                          : 'py-2 text-sm text-slate-600 dark:text-slate-400 font-medium'
                     }`}
                   >
                     <Icon className="w-4 h-4 shrink-0" />

@@ -264,6 +264,15 @@ export function buildMultiBetTickets(
   if (effectiveRunnersCount < 2) return [];
 
   const openness = getOpennessRatio(config);
+  const userMinBetProb = Math.max(
+    0,
+    Math.min(
+      0.75,
+      typeof config.minBetWinProb === 'number' && Number.isFinite(config.minBetWinProb)
+        ? config.minBetWinProb
+        : 0,
+    ),
+  );
 
   const runnerNumbers = runners.map((r) => r.numPmu);
   const winProbs = runners.map((r) => (useCalibrated ? r.winProb : r.rawWinProb));
@@ -296,6 +305,7 @@ export function buildMultiBetTickets(
     const spec = FORMAT_SPECS[format];
     if (effectiveRunnersCount < spec.minRunners) return false;
     if (spec.requiresEventRace && !isEventRace) return false;
+    if (modelProb < userMinBetProb) return false;
 
     let effectiveMinEv = minEv;
     let stakeScale = 1;
@@ -367,7 +377,7 @@ export function buildMultiBetTickets(
     const minOddsWin = lerp(3.0, 2.3, openness);
     const maxOddsWin = lerp(20.0, 26.0, openness);
     const strictGateOdds = lerp(3.2, 2.6, openness);
-    const minProbWin = lerp(0.055, 0.042, openness);
+    const minProbWin = Math.max(lerp(0.055, 0.042, openness), userMinBetProb);
     const maxWinPerRace = openness >= 0.72 ? 2 : 1;
 
     const candidates: Array<{ idx: number; score: number; baseReqEv: number }> = [];
@@ -432,7 +442,7 @@ export function buildMultiBetTickets(
     const maxOddsPlace = lerp(16.5, 22.0, openness);
     const minEstPlaceOdds = lerp(1.50, 1.35, openness);
     const maxDaiPlace = lerp(0.29, 0.35, openness);
-    const minProbPlace = lerp(0.25, 0.20, openness);
+    const minProbPlace = Math.max(lerp(0.25, 0.20, openness), userMinBetProb);
     const maxPlacePerRace = openness >= 0.35 ? 2 : 1;
 
     const candidates: Array<{ idx: number; score: number; baseReqEv: number }> = [];
@@ -520,7 +530,7 @@ export function buildMultiBetTickets(
   if (enabled.has('COUPLE_GAGNANT') && effectiveRunnersCount >= FORMAT_SPECS.COUPLE_GAGNANT.minRunners && topByPlace.length >= 2) {
     const spec = FORMAT_SPECS.COUPLE_GAGNANT;
     const minEvCg = lerp(Math.max(config.minEvExotic, 0.18), Math.max(config.minEvExotic, 0.06), openness);
-    const minProbCg = lerp(0.045, 0.018, openness);
+    const minProbCg = Math.max(lerp(0.045, 0.018, openness), userMinBetProb);
     const poolCg =
       openness >= 0.45
         ? Array.from(new Set([...topByPlace.slice(0, 7), ...valueRunners]))
@@ -553,7 +563,7 @@ export function buildMultiBetTickets(
   if (enabled.has('COUPLE_PLACE') && effectiveRunnersCount >= FORMAT_SPECS.COUPLE_PLACE.minRunners && topByPlace.length >= 2) {
     const spec = FORMAT_SPECS.COUPLE_PLACE;
     const minEvCp = lerp(Math.max(config.minEvExotic, 0.16), Math.max(config.minEvExotic, 0.05), openness);
-    const minProbCp = lerp(0.095, 0.032, openness);
+    const minProbCp = Math.max(lerp(0.095, 0.032, openness), userMinBetProb);
     const poolCp =
       openness >= 0.35
         ? Array.from(new Set([...topByPlace.slice(0, 8), ...valueRunners]))
@@ -592,7 +602,7 @@ export function buildMultiBetTickets(
       Math.max(0.03, config.minEvExotic * 0.45),
       openness,
     );
-    const minProb2s4 = lerp(0.14, 0.042, openness);
+    const minProb2s4 = Math.max(lerp(0.14, 0.042, openness), userMinBetProb);
     const max2s4Tickets = openness >= 0.75 ? 3 : openness >= 0.35 ? 2 : 1;
 
     const spec = FORMAT_SPECS.DEUX_SUR_QUATRE;
@@ -626,7 +636,7 @@ export function buildMultiBetTickets(
       Math.max(config.minEvExotic, 0.08),
       openness,
     );
-    const minProbTrio = lerp(0.030, 0.012, openness);
+    const minProbTrio = Math.max(lerp(0.030, 0.012, openness), userMinBetProb);
     const poolTrio =
       openness >= 0.25
         ? Array.from(new Set([...topByPlace.slice(0, 6), ...valueRunners]))
@@ -665,7 +675,7 @@ export function buildMultiBetTickets(
       Math.max(config.minEvExotic, 0.06),
       openness,
     );
-    const minProbMulti = lerp(0.042, 0.018, openness);
+    const minProbMulti = Math.max(lerp(0.042, 0.018, openness), userMinBetProb);
 
     const candidateFives: number[][] = [];
     if (openness >= 0.25) {
@@ -715,7 +725,7 @@ export function buildMultiBetTickets(
       Math.max(config.minEvExotic + 0.12, 0.25),
       openness,
     );
-    const minProbPick5 = lerp(0.085, 0.025, openness);
+    const minProbPick5 = Math.max(lerp(0.085, 0.025, openness), userMinBetProb);
     const candidateFives: number[][] = [topByPlace.slice(0, 5)];
     if (openness >= 0.35 && topByPlace.length >= 6) {
       candidateFives.push([...topByPlace.slice(0, 4), topByPlace[5]]);
@@ -755,7 +765,7 @@ export function buildMultiBetTickets(
       Math.max(config.minEvExotic + 0.04, 0.16),
       openness,
     );
-    const minProbQuinte = lerp(0.010, 0.006, openness);
+    const minProbQuinte = Math.max(lerp(0.010, 0.006, openness), userMinBetProb);
     if (mProb >= minProbQuinte) {
       addTicket('QUINTE', five, mProb, estOdds, minEvQuinte);
     }
