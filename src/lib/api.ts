@@ -144,18 +144,31 @@ export type SimulationMutationEvent =
   | { type: 'CLEAR_PENDING' }
   | { type: 'RESET_PORTFOLIO'; resetAt: string };
 
-const simulationListeners = new Set<(ev: SimulationMutationEvent) => void>();
+const simulationListeners = new Set<(ev: SimulationMutationEvent) => void | Promise<void>>();
 
-export function onSimulationMutation(listener: (ev: SimulationMutationEvent) => void): () => void {
+export function onSimulationMutation(
+  listener: (ev: SimulationMutationEvent) => void | Promise<void>,
+): () => void {
   simulationListeners.add(listener);
   return () => {
     simulationListeners.delete(listener);
   };
 }
 
-function emitSimulationMutation(ev: SimulationMutationEvent): void {
+async function emitSimulationMutation(ev: SimulationMutationEvent): Promise<void> {
+  const pending: Promise<void>[] = [];
   for (const cb of simulationListeners) {
-    cb(ev);
+    try {
+      const res = cb(ev);
+      if (res && typeof (res as Promise<void>).then === 'function') {
+        pending.push(res);
+      }
+    } catch {
+      // ignore individual listener sync error
+    }
+  }
+  if (pending.length > 0) {
+    await Promise.allSettled(pending);
   }
 }
 
@@ -410,25 +423,35 @@ export interface SimulationBetsResponse {
     lossLimitCurrentLossEur?: number;
     lossLimitTriggeredAt?: string | null;
     lossLimitResetAt?: string | null;
+    notifyNtfyEnabled?: boolean;
+    notifyNtfyTopic?: string;
+    lastNotifiedAt?: string | null;
   };
 }
 
 export async function fetchSimulationBets(emitSync = true): Promise<SimulationBetsResponse> {
   const data = await handleJson<SimulationBetsResponse>(await apiFetch('/api/simulation/bets'));
+  if (data.lastResetAt) {
+    saveLocalSimResetAt(data.lastResetAt);
+  }
   if (emitSync) {
-    emitSimulationMutation({ type: 'SYNC_BETS', bets: data.bets, lastResetAt: data.lastResetAt });
+    void emitSimulationMutation({ type: 'SYNC_BETS', bets: data.bets, lastResetAt: data.lastResetAt });
   }
   return data;
 }
 
 export async function restoreSimulationBets(
   bets: SimulationBet[],
+  lastResetAt?: string | null,
 ): Promise<SimulationBetsResponse & { restored: boolean }> {
   return handleJson(
     await apiFetch('/api/simulation/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bets }),
+      body: JSON.stringify({
+        bets,
+        ...(lastResetAt ? { lastResetAt } : {}),
+      }),
     }),
   );
 }
@@ -498,9 +521,20 @@ export async function placeAllRecommendedBets(filters?: {
   return res;
 }
 
-export async function resetSimulationPortfolio(): Promise<{ ok: boolean }> {
-  const res = await handleJson<{ ok: boolean }>(await apiFetch('/api/simulation/reset', { method: 'POST' }));
-  emitSimulationMutation({ type: 'RESET_PORTFOLIO', resetAt: new Date().toISOString() });
+export async function resetSimulationPortfolio(
+  resetAt?: string,
+): Promise<SimulationBetsResponse & { ok: boolean }> {
+  const reqResetAt = resetAt || new Date().toISOString();
+  const res = await handleJson<SimulationBetsResponse & { ok: boolean }>(
+    await apiFetch('/api/simulation/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resetAt: reqResetAt }),
+    }),
+  );
+  const effectiveResetAt = res.lastResetAt || reqResetAt;
+  clearLocalSimulationBets(effectiveResetAt);
+  await emitSimulationMutation({ type: 'RESET_PORTFOLIO', resetAt: effectiveResetAt });
   return res;
 }
 
@@ -510,17 +544,29 @@ export async function resetSimulationLossLimit(): Promise<SimulationBetsResponse
   );
 }
 
+export async function sendTestPhoneNotification(
+  topic?: string,
+): Promise<{ ok: boolean; topic: string; message: string }> {
+  return handleJson(
+    await apiFetch('/api/notifications/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(topic !== undefined ? { topic } : {}),
+    }),
+  );
+}
+
 export async function clearPendingSimulationBets(): Promise<{ ok: boolean; deletedCount: number }> {
   const res = await handleJson<{ ok: boolean; deletedCount: number }>(
     await apiFetch('/api/simulation/bets/pending', { method: 'DELETE' }),
   );
-  emitSimulationMutation({ type: 'CLEAR_PENDING' });
+  await emitSimulationMutation({ type: 'CLEAR_PENDING' });
   return res;
 }
 
 export async function deleteSimulationBet(id: string): Promise<void> {
   await handleJson(await apiFetch(`/api/simulation/bets/${id}`, { method: 'DELETE' }));
-  emitSimulationMutation({ type: 'DELETE_BET', betId: id });
+  await emitSimulationMutation({ type: 'DELETE_BET', betId: id });
 }
 
 export async function fetchSchemaSql(): Promise<{ v1: string; v2: string }> {
@@ -615,6 +661,7 @@ export async function placeScenarioInSimulation(payload: {
 
 const ENGINE_CONFIG_STORAGE_KEY = 'turfprob_engine_config_v1';
 const SIM_BETS_STORAGE_KEY = 'turfprob_sim_bets_v1';
+const SIM_RESET_AT_STORAGE_KEY = 'turfprob_sim_reset_at_v1';
 
 export function saveLocalEngineConfig(
   config: EngineConfig,
@@ -658,9 +705,49 @@ export function loadLocalEngineConfig(): {
   return null;
 }
 
-export function saveLocalSimulationBets(bets: SimulationBet[]): void {
+export function saveLocalSimResetAt(resetAtIso?: string | null): string | null {
+  if (!resetAtIso) return loadLocalSimResetAt();
+  const nextMs = Date.parse(resetAtIso);
+  if (!Number.isFinite(nextMs) || nextMs <= 0) return loadLocalSimResetAt();
+  const normalized = new Date(nextMs).toISOString();
   try {
-    localStorage.setItem(SIM_BETS_STORAGE_KEY, JSON.stringify(bets));
+    const prev = loadLocalSimResetAt();
+    const prevMs = prev ? Date.parse(prev) : 0;
+    if (!prev || !Number.isFinite(prevMs) || nextMs > prevMs) {
+      localStorage.setItem(SIM_RESET_AT_STORAGE_KEY, normalized);
+      return normalized;
+    }
+    return prev;
+  } catch {
+    return normalized;
+  }
+}
+
+export function loadLocalSimResetAt(): string | null {
+  try {
+    const raw = localStorage.getItem(SIM_RESET_AT_STORAGE_KEY);
+    if (!raw) return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function filterPostResetBets(bets: SimulationBet[]): SimulationBet[] {
+  const resetIso = loadLocalSimResetAt();
+  const resetMs = resetIso ? Date.parse(resetIso) : 0;
+  if (!Number.isFinite(resetMs) || resetMs <= 0) return bets;
+  return bets.filter((b) => typeof b.createdAt === 'string' && Date.parse(b.createdAt) > resetMs);
+}
+
+export function saveLocalSimulationBets(bets: SimulationBet[], resetAtIso?: string | null): void {
+  if (resetAtIso) {
+    saveLocalSimResetAt(resetAtIso);
+  }
+  try {
+    const filtered = filterPostResetBets(bets);
+    localStorage.setItem(SIM_BETS_STORAGE_KEY, JSON.stringify(filtered));
   } catch {
     // ignore storage quota errors
   }
@@ -685,13 +772,16 @@ export function loadLocalSimulationBets(): SimulationBet[] {
     const raw = localStorage.getItem(SIM_BETS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SimulationBet[]) : [];
+    return Array.isArray(parsed) ? filterPostResetBets(parsed as SimulationBet[]) : [];
   } catch {
     return [];
   }
 }
 
-export function clearLocalSimulationBets(): void {
+export function clearLocalSimulationBets(resetAtIso?: string | null): void {
+  if (resetAtIso) {
+    saveLocalSimResetAt(resetAtIso);
+  }
   try {
     localStorage.removeItem(SIM_BETS_STORAGE_KEY);
   } catch {

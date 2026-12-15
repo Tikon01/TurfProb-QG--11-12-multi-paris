@@ -78,19 +78,28 @@ let configSavedAt: string | null = null;
 let simulationBets: SimulationBet[] = [];
 let lastSimResetAt: string | null = null;
 let autoTriggeredRaceKeys = new Set<string>();
+let notifiedRaceKeys = new Set<string>();
 let lastAutoBetCheckedAt: string | null = null;
 let lastAutoBetPlacedAt: string | null = null;
+let lastNotifiedAt: string | null = null;
 let lossLimitLocked = false;
 let lossLimitBaselineBankroll: number | null = null;
 let lossLimitTriggeredAt: string | null = null;
 let lossLimitResetAt: string | null = null;
 let isAutoBetTickRunning = false;
+let isNotifyTickRunning = false;
 let lastSyncedAt: string | null = null;
 let lastCalibratedParisDate = '';
 let activeSyncPromise: Promise<PmuSyncResult | null> | null = null;
 let activeLiveOddsPromise: Promise<void> | null = null;
 let pendingTrackRecordRecalibration = false;
 const lastRaceLiveFetchMs = new Map<number, number>();
+
+function sanitizeNtfyTopic(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return /^[a-zA-Z0-9_-]{6,64}$/.test(trimmed) ? trimmed : '';
+}
 
 function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
   return (
@@ -116,6 +125,8 @@ function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
     (cfg.autoValidateLeadSeconds ?? DEFAULT_ENGINE_CONFIG.autoValidateLeadSeconds) !== DEFAULT_ENGINE_CONFIG.autoValidateLeadSeconds ||
     Math.abs((cfg.maxDailyAutoStakeEur ?? DEFAULT_ENGINE_CONFIG.maxDailyAutoStakeEur!) - DEFAULT_ENGINE_CONFIG.maxDailyAutoStakeEur!) > 1e-6 ||
     Math.abs((cfg.autoLossLimitPct ?? DEFAULT_ENGINE_CONFIG.autoLossLimitPct!) - DEFAULT_ENGINE_CONFIG.autoLossLimitPct!) > 1e-6 ||
+    (cfg.notifyNtfyEnabled ?? false) !== (DEFAULT_ENGINE_CONFIG.notifyNtfyEnabled ?? false) ||
+    (cfg.notifyNtfyTopic ?? '') !== (DEFAULT_ENGINE_CONFIG.notifyNtfyTopic ?? '') ||
     cfg.enabledFormats.length !== DEFAULT_ENGINE_CONFIG.enabledFormats.length ||
     cfg.enabledFormats.some((f) => !DEFAULT_ENGINE_CONFIG.enabledFormats.includes(f))
   );
@@ -180,6 +191,8 @@ function loadPersistedBets(): SimulationBet[] {
           bets: SimulationBet[];
           lastResetAt?: string | null;
           autoTriggeredRaceKeys?: unknown;
+          notifiedRaceKeys?: unknown;
+          lastNotifiedAt?: unknown;
           lossLimitLocked?: unknown;
           lossLimitBaselineBankroll?: unknown;
           lossLimitTriggeredAt?: unknown;
@@ -191,6 +204,12 @@ function loadPersistedBets(): SimulationBet[] {
             wrapper.autoTriggeredRaceKeys.filter((k): k is string => typeof k === 'string' && k.length > 0),
           );
         }
+        if (Array.isArray(wrapper.notifiedRaceKeys)) {
+          notifiedRaceKeys = new Set(
+            wrapper.notifiedRaceKeys.filter((k): k is string => typeof k === 'string' && k.length > 0),
+          );
+        }
+        lastNotifiedAt = typeof wrapper.lastNotifiedAt === 'string' ? wrapper.lastNotifiedAt : null;
         lossLimitLocked = wrapper.lossLimitLocked === true;
         lossLimitBaselineBankroll =
           typeof wrapper.lossLimitBaselineBankroll === 'number' && Number.isFinite(wrapper.lossLimitBaselineBankroll)
@@ -217,6 +236,8 @@ function savePersistedBets(): void {
           bets: simulationBets,
           lastResetAt: lastSimResetAt,
           autoTriggeredRaceKeys: Array.from(autoTriggeredRaceKeys).slice(-400),
+          notifiedRaceKeys: Array.from(notifiedRaceKeys).slice(-400),
+          lastNotifiedAt,
           lossLimitLocked,
           lossLimitBaselineBankroll,
           lossLimitTriggeredAt,
@@ -340,13 +361,74 @@ function settlePendingBetsFromEngine(): number {
   simulationBets = simulationBets.map((bet) => {
     if (bet.status !== 'PENDING') return bet;
     const detail = findRaceDetailByIdOrKey(bet.raceId, bet.raceKey);
-    if (!detail || !detail.isFinished || detail.officialOrder.length === 0) return bet;
-    const settled = settleSimulationBet(bet.betFormat, bet.selection, bet.stake, bet.oddsAtBet, detail);
-    if (settled.status === 'PENDING') return bet;
+    if (!detail) return bet;
+
+    const orderedFormat = PMU_RULES[bet.betFormat]?.ordered ?? false;
+    const matched = detail.tickets.find(
+      (t) =>
+        t.format === bet.betFormat &&
+        t.selection.length === bet.selection.length &&
+        (orderedFormat
+          ? t.selection.every((n, i) => n === bet.selection[i])
+          : t.selection.every((n) => bet.selection.includes(n))),
+    );
+    const estimated = matched
+      ? null
+      : estimateSelectionMetrics(detail.runners, bet.betFormat, bet.selection);
+
+    const rawProb = matched?.modelProb ?? estimated?.modelProb ?? bet.modelProb;
+    const rawOdds = matched?.estOdds ?? estimated?.estOdds ?? bet.oddsAtBet;
+    const nextModelProb = Number(
+      Math.max(0, Math.min(1, Number.isFinite(rawProb) ? rawProb : bet.modelProb)).toFixed(4),
+    );
+    const nextOddsAtBet = Number(
+      Math.max(1, Math.min(1000, Number.isFinite(rawOdds) ? rawOdds : bet.oddsAtBet)).toFixed(2),
+    );
+    const kellyEval = computeFractionalKellyStake(
+      nextModelProb,
+      nextOddsAtBet,
+      bet.betFormat,
+      currentConfig,
+    );
+    const rawEv = matched?.ev ?? estimated?.ev ?? kellyEval.ev;
+    const nextEvExpected = Number(
+      Math.max(-1, Math.min(100, Number.isFinite(rawEv) ? rawEv : bet.evExpected)).toFixed(4),
+    );
+    const nextKellyRecommended = Number(
+      Math.max(0, Math.min(100000, Number.isFinite(kellyEval.stake) ? kellyEval.stake : bet.kellyRecommended)).toFixed(2),
+    );
+    const nextIsRecommended = Boolean(matched);
+    const nextRaceStartTime = detail.startTime || bet.raceStartTime;
+    const nextFrozenAt = detail.frozenAt || bet.frozenAt;
+
+    const settled =
+      detail.isFinished && detail.officialOrder.length > 0
+        ? settleSimulationBet(bet.betFormat, bet.selection, bet.stake, nextOddsAtBet, detail)
+        : { status: 'PENDING' as const, winRank: null, payoutReturn: 0, netProfit: 0 };
+
+    const changed =
+      settled.status !== 'PENDING' ||
+      bet.raceId !== detail.raceId ||
+      Math.abs(nextOddsAtBet - bet.oddsAtBet) >= 0.005 ||
+      Math.abs(nextModelProb - bet.modelProb) >= 0.0001 ||
+      Math.abs(nextEvExpected - bet.evExpected) >= 0.0001 ||
+      Math.abs(nextKellyRecommended - bet.kellyRecommended) >= 0.01 ||
+      bet.isRecommended !== nextIsRecommended ||
+      bet.raceStartTime !== nextRaceStartTime ||
+      bet.frozenAt !== nextFrozenAt;
+
+    if (!changed) return bet;
     updated++;
     return {
       ...bet,
       raceId: detail.raceId,
+      raceStartTime: nextRaceStartTime,
+      oddsAtBet: nextOddsAtBet,
+      modelProb: nextModelProb,
+      evExpected: nextEvExpected,
+      kellyRecommended: nextKellyRecommended,
+      isRecommended: nextIsRecommended,
+      frozenAt: nextFrozenAt,
       status: settled.status,
       winRank: settled.winRank,
       payoutReturn: settled.payoutReturn,
@@ -433,9 +515,9 @@ async function refreshSingleRaceLiveIfNeeded(raceId: number): Promise<void> {
       recomputeDatasetMeta(dataset);
       engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
       engineResult.rescoreTodayRace(raw, currentConfig);
+      settlePendingBetsFromEngine();
       if (status.newlyFinished) {
         pendingTrackRecordRecalibration = true;
-        settlePendingBetsFromEngine();
         void syncPmuAndRecalibrate({ force: true });
       }
     }
@@ -473,6 +555,18 @@ async function refreshTodayOpenOddsBackground(): Promise<void> {
   return activeLiveOddsPromise;
 }
 
+function getEffectiveLeadSeconds(): number {
+  return Math.max(60, Math.min(120, Math.round(currentConfig.autoValidateLeadSeconds ?? 60)));
+}
+
+function formatLeadTimeLabel(leadSec: number): string {
+  const sec = Math.max(60, Math.min(120, Math.round(leadSec)));
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (rem === 0) return `${mins} min`;
+  return `${mins} min ${String(rem).padStart(2, '0')}`;
+}
+
 async function runAutoValidatePreStartTick(): Promise<void> {
   if (!dataset || !engineResult || isAutoBetTickRunning) return;
   if (currentConfig.autoValidatePreStart === false) return;
@@ -489,7 +583,7 @@ async function runAutoValidatePreStartTick(): Promise<void> {
       return;
     }
 
-    const leadSec = Math.max(15, Math.min(180, currentConfig.autoValidateLeadSeconds ?? 60));
+    const leadSec = getEffectiveLeadSeconds();
     const leadMs = leadSec * 1000;
 
     const candidates = engineResult.raceSummaries
@@ -499,7 +593,8 @@ async function runAutoValidatePreStartTick(): Promise<void> {
         const startMs = Date.parse(r.startTime);
         if (!Number.isFinite(startMs)) return false;
         const diffMs = startMs - nowMs;
-        return diffMs > 1_000 && diffMs <= leadMs;
+        // Trigger just before the cutoff and block automatic bets once < leadSec remain
+        return diffMs >= leadMs && diffMs <= leadMs + 25_000;
       })
       .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
 
@@ -563,6 +658,168 @@ async function runAutoValidatePreStartTick(): Promise<void> {
   }
 }
 
+function formatTimeParisHHhMM(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '--h--';
+  const parts = new Intl.DateTimeFormat('fr-FR', {
+    timeZone: 'Europe/Paris',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(dt);
+  const hh = parts.find((p) => p.type === 'hour')?.value ?? '00';
+  const mm = parts.find((p) => p.type === 'minute')?.value ?? '00';
+  return `${hh}h${mm}`;
+}
+
+function formatEuroStakeFr(amount: number): string {
+  const rounded = Number(amount.toFixed(2));
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2).replace('.', ',');
+}
+
+function formatNtfyRaceMessage(
+  detail: Pick<RaceDetail, 'reunionNum' | 'courseNum' | 'hippodrome' | 'title' | 'startTime'>,
+  tickets: Array<{
+    format: BetFormat;
+    selection: number[];
+    selectionNames: string[];
+    recommendedStake: number;
+    estOdds: number;
+  }>,
+  leadSec = getEffectiveLeadSeconds(),
+): { title: string; message: string } {
+  const title = `🏇 Pari PMU — Départ dans ${formatLeadTimeLabel(leadSec)} (${formatTimeParisHHhMM(detail.startTime)})`;
+  const lines: string[] = [
+    `Course : R${detail.reunionNum}C${detail.courseNum} — ${detail.hippodrome} · ${detail.title}`,
+  ];
+
+  tickets.forEach((t, idx) => {
+    const rule = PMU_RULES[t.format];
+    const label = rule?.label ?? t.format;
+    const isSingle = t.selection.length === 1;
+    const sep = rule?.ordered ? ' → ' : ' - ';
+    const selectionLine = isSingle
+      ? `• Numéro : N° ${t.selection[0]}${t.selectionNames[0] ? ` (${t.selectionNames[0]})` : ''}`
+      : `• Numéros : ${t.selection.join(sep)}`;
+    const oddsLine = isSingle
+      ? `• Cote actuelle : ${t.estOdds.toFixed(1).replace('.', ',')}`
+      : `• Cote est. : ${t.estOdds.toFixed(1).replace('.', ',')}`;
+
+    lines.push('');
+    lines.push(`Ticket ${idx + 1}`);
+    lines.push(`• Formule PMU : ${label}`);
+    lines.push(selectionLine);
+    lines.push(`• Mise à jouer : ${formatEuroStakeFr(t.recommendedStake)} €`);
+    lines.push(oddsLine);
+  });
+
+  return { title, message: lines.join('\n') };
+}
+
+async function sendNtfyPush(topic: string, title: string, message: string): Promise<void> {
+  const cleanTopic = sanitizeNtfyTopic(topic);
+  if (!cleanTopic) {
+    throw new Error('Nom de canal ntfy invalide (6 à 64 caractères : lettres, chiffres, - ou _).');
+  }
+  const resp = await fetch('https://ntfy.sh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      topic: cleanTopic,
+      title,
+      message,
+      priority: 4,
+      tags: ['horse_racing'],
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => '');
+    throw new Error(`Erreur envoi notification ntfy (${resp.status})${txt ? ` : ${txt.slice(0, 120)}` : ''}`);
+  }
+}
+
+async function runPreStartNotifyTick(): Promise<void> {
+  if (!dataset || !engineResult || isNotifyTickRunning) return;
+  if (currentConfig.notifyNtfyEnabled !== true) return;
+  const cleanTopic = sanitizeNtfyTopic(currentConfig.notifyNtfyTopic);
+  if (!cleanTopic) return;
+
+  isNotifyTickRunning = true;
+  try {
+    const nowMs = Date.now();
+    const leadSec = getEffectiveLeadSeconds();
+    const leadMs = leadSec * 1000;
+    const candidates = engineResult.raceSummaries
+      .filter((r) => {
+        if (r.isFinished) return false;
+        if (notifiedRaceKeys.has(r.raceKey)) return false;
+        const startMs = Date.parse(r.startTime);
+        if (!Number.isFinite(startMs)) return false;
+        const diffMs = startMs - nowMs;
+        return diffMs >= leadMs && diffMs <= leadMs + 25_000;
+      })
+      .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+
+    if (candidates.length === 0) return;
+
+    let keysChanged = false;
+    for (const summary of candidates) {
+      const raw = engineResult.rawRaceById.get(summary.raceId);
+      if (!raw || raw.isFinished) {
+        notifiedRaceKeys.add(summary.raceKey);
+        keysChanged = true;
+        continue;
+      }
+
+      try {
+        const status = await syncLiveOddsForRace(raw, true);
+        lastSyncedAt = new Date().toISOString();
+        lastRaceLiveFetchMs.set(raw.raceId, Date.now());
+        if (status.changed && engineResult) {
+          recomputeDatasetMeta(dataset);
+          engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
+        }
+      } catch {
+        // fallback to latest cached odds
+      }
+
+      const freshDetail = engineResult.rescoreTodayRace(raw, currentConfig);
+      notifiedRaceKeys.add(freshDetail.raceKey);
+      keysChanged = true;
+
+      if (freshDetail.isFinished || !getRaceBettingStatus(freshDetail, Date.now()).allowed) {
+        continue;
+      }
+
+      const manualBets = simulationBets.filter((b) => !b.autoPlaced);
+      const eligibleTickets = freshDetail.tickets.filter(
+        (t) =>
+          t.recommendedStake > 0 &&
+          !hasDuplicateSimulationBet(manualBets, freshDetail, t.format, t.selection),
+      );
+      if (eligibleTickets.length === 0) continue;
+
+      try {
+        const { title, message } = formatNtfyRaceMessage(freshDetail, eligibleTickets, leadSec);
+        await sendNtfyPush(cleanTopic, title, message);
+        lastNotifiedAt = new Date().toISOString();
+        console.log(
+          `[TurfProb RV] Notification T-${leadSec}s envoyée sur ntfy/${cleanTopic} pour ${freshDetail.raceKey} (${eligibleTickets.length} ticket(s))`,
+        );
+      } catch (err) {
+        console.error('[TurfProb RV] Erreur envoi ntfy:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    if (keysChanged) {
+      savePersistedBets();
+    }
+  } finally {
+    isNotifyTickRunning = false;
+  }
+}
+
 function bootEngine(): void {
   try {
     console.log('[TurfProb RV] Loading historical PMU dataset...');
@@ -588,12 +845,21 @@ function bootEngine(): void {
     evaluateLossLimitState();
     isBooting = false;
 
-    // Immediate sync + fast pre-start T-1min auto-validation check (5s) + live odds (30s) + full recalibration sync (5m)
+    const runScheduledRaceTicks = async () => {
+      await runPreStartNotifyTick();
+      await runAutoValidatePreStartTick();
+    };
+
+    // Immediate sync + fast pre-start notify / auto-validation check (5s) + live odds (30s) + full recalibration sync (5m)
     setImmediate(() => {
-      void runAutoValidatePreStartTick();
-      void syncPmuAndRecalibrate({ force: true }).then(() => void runAutoValidatePreStartTick());
+      void runScheduledRaceTicks();
+      void syncPmuAndRecalibrate({ force: true }).then(() => {
+        void runScheduledRaceTicks();
+      });
     });
-    setInterval(() => void runAutoValidatePreStartTick(), 5 * 1000);
+    setInterval(() => {
+      void runScheduledRaceTicks();
+    }, 5 * 1000);
     setInterval(() => void refreshTodayOpenOddsBackground(), 30 * 1000);
     setInterval(() => void syncPmuAndRecalibrate({ force: false }), 5 * 60 * 1000);
   } catch (err) {
@@ -662,7 +928,12 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
         ? raw.autoValidatePreStart
         : currentConfig.autoValidatePreStart ?? true,
     autoValidateLeadSeconds: Math.round(
-      clamp(raw.autoValidateLeadSeconds, 15, 180, currentConfig.autoValidateLeadSeconds ?? 60),
+      clamp(
+        raw.autoValidateLeadSeconds,
+        60,
+        120,
+        Math.max(60, Math.min(120, currentConfig.autoValidateLeadSeconds ?? 60)),
+      ),
     ),
     maxDailyAutoStakeEur: Math.round(
       clamp(raw.maxDailyAutoStakeEur, 0, 10000, currentConfig.maxDailyAutoStakeEur ?? 0),
@@ -670,6 +941,14 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
     autoLossLimitPct: Number(
       clamp(raw.autoLossLimitPct, 0, 0.8, currentConfig.autoLossLimitPct ?? 0).toFixed(2),
     ),
+    notifyNtfyEnabled:
+      typeof raw.notifyNtfyEnabled === 'boolean'
+        ? raw.notifyNtfyEnabled
+        : currentConfig.notifyNtfyEnabled ?? false,
+    notifyNtfyTopic:
+      typeof raw.notifyNtfyTopic === 'string'
+        ? sanitizeNtfyTopic(raw.notifyNtfyTopic)
+        : currentConfig.notifyNtfyTopic ?? '',
   };
 }
 
@@ -1421,9 +1700,13 @@ async function startServer() {
     savePersistedEngineConfig(currentConfig, true);
     if (engineResult) {
       engineResult.rescoreTodayWithConfig(currentConfig, getActiveTodayDate());
+      settlePendingBetsFromEngine();
     }
-    if (currentConfig.autoValidatePreStart !== false) {
-      setImmediate(() => void runAutoValidatePreStartTick());
+    if (currentConfig.notifyNtfyEnabled || currentConfig.autoValidatePreStart !== false) {
+      setImmediate(async () => {
+        await runPreStartNotifyTick();
+        await runAutoValidatePreStartTick();
+      });
     }
     res.json({
       ok: true,
@@ -1453,6 +1736,7 @@ async function startServer() {
     evaluateLossLimitState();
     savePersistedEngineConfig(currentConfig, true);
     engineResult = runWalkForwardEngine(dataset, currentConfig, prevLogs, note);
+    settlePendingBetsFromEngine();
     res.json(buildSummaryResponse());
   });
 
@@ -1468,6 +1752,7 @@ async function startServer() {
       prevLogs,
       'Réinitialisation des paramètres optimaux Walk-Forward V2',
     );
+    settlePendingBetsFromEngine();
     res.json(buildSummaryResponse());
   });
 
@@ -1502,7 +1787,7 @@ async function startServer() {
       },
       autoBetting: {
         enabled: currentConfig.autoValidatePreStart !== false,
-        leadSeconds: currentConfig.autoValidateLeadSeconds ?? 60,
+        leadSeconds: getEffectiveLeadSeconds(),
         lastCheckedAt: lastAutoBetCheckedAt,
         lastAutoPlacedAt: lastAutoBetPlacedAt,
         autoPlacedTodayCount,
@@ -1516,9 +1801,63 @@ async function startServer() {
         lossLimitCurrentLossEur: lossState.currentLossEur,
         lossLimitTriggeredAt,
         lossLimitResetAt,
+        notifyNtfyEnabled: currentConfig.notifyNtfyEnabled === true,
+        notifyNtfyTopic: currentConfig.notifyNtfyTopic ?? '',
+        lastNotifiedAt,
       },
     };
   }
+
+  app.post('/api/notifications/test', async (req, res) => {
+    const requestedTopic =
+      typeof req.body?.topic === 'string' ? req.body.topic : currentConfig.notifyNtfyTopic ?? '';
+    const cleanTopic = sanitizeNtfyTopic(requestedTopic);
+    if (!cleanTopic) {
+      return res.status(400).json({
+        error:
+          'Nom de canal ntfy manquant ou invalide (6 à 64 caractères : lettres, chiffres, tirets - ou _).',
+      });
+    }
+
+    const leadSec = getEffectiveLeadSeconds();
+    const { title, message } = formatNtfyRaceMessage(
+      {
+        reunionNum: 1,
+        courseNum: 4,
+        hippodrome: 'Vincennes',
+        title: 'Prix de Bretagne (Test)',
+        startTime: new Date(Date.now() + leadSec * 1000).toISOString(),
+      },
+      [
+        {
+          format: 'SIMPLE_PLACE',
+          selection: [7],
+          selectionNames: ['HURRICANE WIND'],
+          recommendedStake: 12,
+          estOdds: 3.4,
+        },
+        {
+          format: 'COUPLE_PLACE',
+          selection: [7, 11],
+          selectionNames: ['HURRICANE WIND', 'KILOWATT'],
+          recommendedStake: 6,
+          estOdds: 6.8,
+        },
+      ],
+      leadSec,
+    );
+
+    try {
+      await sendNtfyPush(cleanTopic, title, message);
+      lastNotifiedAt = new Date().toISOString();
+      savePersistedBets();
+      res.json({ ok: true, topic: cleanTopic, message });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Échec d’envoi vers ntfy.sh.',
+      });
+    }
+  });
 
   app.get('/api/simulation/bets', (_req, res) => {
     res.json(buildSimulationPayload());
@@ -1527,7 +1866,31 @@ async function startServer() {
   app.post('/api/simulation/restore', (req, res) => {
     if (!engineResult) return res.status(503).json({ error: 'Moteur en cours de chargement' });
     const incoming = Array.isArray(req.body?.bets) ? (req.body.bets as SimulationBet[]) : [];
+    const reqResetRaw = typeof req.body?.lastResetAt === 'string' ? req.body.lastResetAt : null;
+    const reqResetMs = reqResetRaw ? Date.parse(reqResetRaw) : 0;
+    const curResetMs = lastSimResetAt ? Date.parse(lastSimResetAt) : 0;
     let restored = false;
+
+    if (Number.isFinite(reqResetMs) && reqResetMs > curResetMs) {
+      lastSimResetAt = new Date(reqResetMs).toISOString();
+      const beforeCount = simulationBets.length;
+      simulationBets = simulationBets.filter(
+        (b) => typeof b.createdAt === 'string' && Date.parse(b.createdAt) > reqResetMs,
+      );
+      if (simulationBets.length === 0) {
+        autoTriggeredRaceKeys.clear();
+        lastAutoBetPlacedAt = null;
+        lossLimitLocked = false;
+        lossLimitBaselineBankroll = STARTING_SIM_BANKROLL;
+        lossLimitTriggeredAt = null;
+        lossLimitResetAt = lastSimResetAt;
+      }
+      if (beforeCount !== simulationBets.length || reqResetMs > curResetMs) {
+        savePersistedBets();
+        restored = true;
+      }
+    }
+
     if (incoming.length > 0) {
       const existingIds = new Set(simulationBets.map((b) => b.id));
       const resetMs = lastSimResetAt ? Date.parse(lastSimResetAt) : 0;
@@ -1545,7 +1908,8 @@ async function startServer() {
         ) {
           continue;
         }
-        if (resetMs > 0 && b.createdAt && Date.parse(b.createdAt) <= resetMs) {
+        const betCreatedMs = typeof b.createdAt === 'string' ? Date.parse(b.createdAt) : NaN;
+        if (resetMs > 0 && (!Number.isFinite(betCreatedMs) || betCreatedMs <= resetMs)) {
           continue;
         }
         const raceRef = { raceId: b.raceId, raceKey: b.raceKey, raceDate: b.raceDate };
@@ -2038,16 +2402,24 @@ async function startServer() {
     res.json({ ok: true, ...buildSimulationPayload() });
   });
 
-  app.post('/api/simulation/reset', (_req, res) => {
+  app.post('/api/simulation/reset', (req, res) => {
+    const clientResetMs = typeof req.body?.resetAt === 'string' ? Date.parse(req.body.resetAt) : 0;
+    const prevResetMs = lastSimResetAt ? Date.parse(lastSimResetAt) : 0;
+    const effectiveResetMs = Math.max(
+      Date.now(),
+      Number.isFinite(clientResetMs) ? clientResetMs : 0,
+      Number.isFinite(prevResetMs) ? prevResetMs + 1 : 0,
+    );
     simulationBets = [];
     autoTriggeredRaceKeys.clear();
-    lastSimResetAt = new Date().toISOString();
+    lastAutoBetPlacedAt = null;
+    lastSimResetAt = new Date(effectiveResetMs).toISOString();
     lossLimitLocked = false;
     lossLimitBaselineBankroll = STARTING_SIM_BANKROLL;
     lossLimitTriggeredAt = null;
     lossLimitResetAt = lastSimResetAt;
     savePersistedBets();
-    res.json({ ok: true, lastResetAt: lastSimResetAt });
+    res.json({ ok: true, ...buildSimulationPayload() });
   });
 
   app.delete('/api/simulation/bets/:id', (req, res) => {

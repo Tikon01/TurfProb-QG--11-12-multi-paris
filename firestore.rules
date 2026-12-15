@@ -64,6 +64,7 @@ service cloud.firestore {
           'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
           'autoValidatePreStart', 'autoValidateLeadSeconds',
           'maxDailyAutoStakeEur', 'autoLossLimitPct',
+          'notifyNtfyEnabled', 'notifyNtfyTopic',
           'configSavedAt', 'userCustomized', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string
@@ -102,6 +103,8 @@ service cloud.firestore {
         && (!('autoValidateLeadSeconds' in data) || (data.autoValidateLeadSeconds is number && data.autoValidateLeadSeconds >= 10 && data.autoValidateLeadSeconds <= 600))
         && (!('maxDailyAutoStakeEur' in data) || (data.maxDailyAutoStakeEur is number && data.maxDailyAutoStakeEur >= 0 && data.maxDailyAutoStakeEur <= 10000))
         && (!('autoLossLimitPct' in data) || (data.autoLossLimitPct is number && data.autoLossLimitPct >= 0 && data.autoLossLimitPct <= 0.8))
+        && (!('notifyNtfyEnabled' in data) || data.notifyNtfyEnabled is bool)
+        && (!('notifyNtfyTopic' in data) || (data.notifyNtfyTopic is string && data.notifyNtfyTopic.size() <= 64 && data.notifyNtfyTopic.matches('^$|^[a-zA-Z0-9_\\-]{6,64}$')))
         && data.configSavedAt is string && data.configSavedAt.size() <= 40
         && data.userCustomized is bool
         && data.createdAt is timestamp
@@ -212,6 +215,7 @@ service cloud.firestore {
             'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
             'autoValidatePreStart', 'autoValidateLeadSeconds',
             'maxDailyAutoStakeEur', 'autoLossLimitPct',
+            'notifyNtfyEnabled', 'notifyNtfyTopic',
             'configSavedAt', 'userCustomized', 'updatedAt'
           ]);
 
@@ -230,7 +234,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
 
-        // Terminal State Locking: only PENDING bets may be settled to WON/LOST
+        // Terminal State Locking: only PENDING bets may update live odds/metrics or settle to WON/LOST
         allow update: if isValidId(userId)
           && isValidId(betId)
           && isOwner(userId)
@@ -239,9 +243,15 @@ service cloud.firestore {
           && existing().status == 'PENDING'
           && incoming().ownerId == existing().ownerId
           && incoming().betId == existing().betId
+          && incoming().raceKey == existing().raceKey
+          && incoming().betFormat == existing().betFormat
+          && incoming().selection == existing().selection
+          && incoming().stake == existing().stake
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
+            'raceId', 'raceStartTime', 'oddsAtBet', 'modelProb', 'evExpected',
+            'kellyRecommended', 'isRecommended', 'frozenAt',
             'status', 'winRank', 'payoutReturn', 'netProfit', 'updatedAt'
           ]);
 

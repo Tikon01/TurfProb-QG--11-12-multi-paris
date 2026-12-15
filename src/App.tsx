@@ -29,6 +29,7 @@ import {
   fmtLastSync,
   fmtPct,
   loadLocalEngineConfig,
+  loadLocalSimResetAt,
   loadLocalSimulationBets,
   logoutSession,
   onAuthUnauthorized,
@@ -37,6 +38,7 @@ import {
   restoreSimulationBets,
   saveEngineConfig,
   saveLocalEngineConfig,
+  saveLocalSimResetAt,
   saveLocalSimulationBets,
   syncPmuLive,
 } from './lib/api';
@@ -243,35 +245,56 @@ export default function App() {
         const sim = await fetchSimulationBets(false);
         const serverResetMs = sim.lastResetAt ? Date.parse(sim.lastResetAt) : 0;
         const cloudResetMs = cloud.lastSimResetAt ? Date.parse(cloud.lastSimResetAt) : 0;
-        const effectiveResetMs = Math.max(serverResetMs, cloudResetMs);
+        const localResetIso = loadLocalSimResetAt();
+        const localResetMs = localResetIso ? Date.parse(localResetIso) : 0;
+        const effectiveResetMs = Math.max(
+          Number.isFinite(serverResetMs) ? serverResetMs : 0,
+          Number.isFinite(cloudResetMs) ? cloudResetMs : 0,
+          Number.isFinite(localResetMs) ? localResetMs : 0,
+        );
         const effectiveResetIso =
           effectiveResetMs > 0 ? new Date(effectiveResetMs).toISOString() : null;
+        if (effectiveResetIso) {
+          saveLocalSimResetAt(effectiveResetIso);
+        }
 
-        const serverIds = new Set(sim.bets.map((b) => b.id));
+        const validServerBets =
+          effectiveResetMs > 0
+            ? sim.bets.filter((b) => b.createdAt && Date.parse(b.createdAt) > effectiveResetMs)
+            : sim.bets;
+        const serverHasPreResetBets = validServerBets.length !== sim.bets.length;
+        const serverNeedsResetTimestamp =
+          effectiveResetMs > (Number.isFinite(serverResetMs) ? serverResetMs : 0);
+
+        const serverIds = new Set(validServerBets.map((b) => b.id));
         const sigOf = (b: { raceKey?: string; raceId?: number; betFormat: string; selection: number[] }) => {
           const ordered = b.betFormat === 'COUPLE_ORDRE' || b.betFormat === 'TRIO_ORDRE' || b.betFormat === 'TIERCE' || b.betFormat === 'QUARTE_PLUS' || b.betFormat === 'SUPER4';
           const nums = ordered ? [...b.selection] : [...b.selection].sort((x, y) => x - y);
           const rk = (b.raceKey || '').trim().toUpperCase() || String(b.raceId || '');
           return `${rk}|${b.betFormat}|${nums.join('-')}`;
         };
-        const serverSigs = new Set(sim.bets.map(sigOf));
+        const serverSigs = new Set(validServerBets.map(sigOf));
         const missingOnServer = cloud.bets.filter((b) => {
           if (serverIds.has(b.id)) return false;
-          if (effectiveResetMs > 0 && Date.parse(b.createdAt) <= effectiveResetMs) return false;
+          if (effectiveResetMs > 0 && (!b.createdAt || Date.parse(b.createdAt) <= effectiveResetMs)) return false;
           const sig = sigOf(b);
           if (serverSigs.has(sig)) return false;
           serverSigs.add(sig);
           return true;
         });
 
-        let mergedBets = sim.bets;
-        if (missingOnServer.length > 0) {
-          const restored = await restoreSimulationBets([...sim.bets, ...missingOnServer]);
+        let mergedBets = validServerBets;
+        if (missingOnServer.length > 0 || serverHasPreResetBets || serverNeedsResetTimestamp) {
+          const restored = await restoreSimulationBets([...validServerBets, ...missingOnServer], effectiveResetIso);
           mergedBets = restored.bets;
-          saveLocalSimulationBets(mergedBets);
         }
+        saveLocalSimulationBets(mergedBets, effectiveResetIso);
 
-        await syncSimulationBetsToCloud(user, mergedBets, effectiveResetIso);
+        if (effectiveResetIso && mergedBets.length === 0 && cloud.bets.length > 0) {
+          await resetSimulationPortfolioInCloud(user, effectiveResetIso);
+        } else {
+          await syncSimulationBetsToCloud(user, mergedBets, effectiveResetIso);
+        }
         setLastCloudSyncAt(new Date().toISOString());
         setSyncVersion((v) => v + 1);
         if (notify) {
@@ -327,25 +350,23 @@ export default function App() {
 
   useEffect(() => {
     if (authPhase !== 'authenticated' || !firebaseAuthReady || !firebaseUser) return;
-    return onSimulationMutation((ev) => {
-      void (async () => {
-        try {
-          if (ev.type === 'SYNC_BETS') {
-            await syncSimulationBetsToCloud(firebaseUser, ev.bets, ev.lastResetAt);
-          } else if (ev.type === 'UPSERT_BETS') {
-            await syncSimulationBetsToCloud(firebaseUser, ev.bets);
-          } else if (ev.type === 'DELETE_BET') {
-            await deleteSimulationBetFromCloud(firebaseUser, ev.betId);
-          } else if (ev.type === 'CLEAR_PENDING') {
-            await clearPendingBetsFromCloud(firebaseUser, []);
-          } else if (ev.type === 'RESET_PORTFOLIO') {
-            await resetSimulationPortfolioInCloud(firebaseUser, ev.resetAt);
-          }
-          setLastCloudSyncAt(new Date().toISOString());
-        } catch (err) {
-          console.error('Firestore mutation sync error:', err);
+    return onSimulationMutation(async (ev) => {
+      try {
+        if (ev.type === 'SYNC_BETS') {
+          await syncSimulationBetsToCloud(firebaseUser, ev.bets, ev.lastResetAt);
+        } else if (ev.type === 'UPSERT_BETS') {
+          await syncSimulationBetsToCloud(firebaseUser, ev.bets);
+        } else if (ev.type === 'DELETE_BET') {
+          await deleteSimulationBetFromCloud(firebaseUser, ev.betId);
+        } else if (ev.type === 'CLEAR_PENDING') {
+          await clearPendingBetsFromCloud(firebaseUser, []);
+        } else if (ev.type === 'RESET_PORTFOLIO') {
+          await resetSimulationPortfolioInCloud(firebaseUser, ev.resetAt);
         }
-      })();
+        setLastCloudSyncAt(new Date().toISOString());
+      } catch (err) {
+        console.error('Firestore mutation sync error:', err);
+      }
     });
   }, [authPhase, firebaseAuthReady, firebaseUser]);
 
@@ -449,21 +470,40 @@ export default function App() {
 
         // Restore saved simulation portfolio/bets BEFORE rendering views so history never flashes empty
         try {
-          const sim = await fetchSimulationBets();
+          const sim = await fetchSimulationBets(false);
+          const serverResetMs = sim.lastResetAt ? Date.parse(sim.lastResetAt) : 0;
+          const localResetIso = loadLocalSimResetAt();
+          const localResetMs = localResetIso ? Date.parse(localResetIso) : 0;
+          const resetMs = Math.max(
+            Number.isFinite(serverResetMs) ? serverResetMs : 0,
+            Number.isFinite(localResetMs) ? localResetMs : 0,
+          );
+          const effectiveResetIso = resetMs > 0 ? new Date(resetMs).toISOString() : null;
+          if (effectiveResetIso) {
+            saveLocalSimResetAt(effectiveResetIso);
+          }
+
+          const validServerBets =
+            resetMs > 0
+              ? sim.bets.filter((b) => b.createdAt && Date.parse(b.createdAt) > resetMs)
+              : sim.bets;
+          const serverHasPreResetBets = validServerBets.length !== sim.bets.length;
+          const serverNeedsResetTimestamp =
+            resetMs > (Number.isFinite(serverResetMs) ? serverResetMs : 0);
+
           const localBets = loadLocalSimulationBets();
-          const resetMs = sim.lastResetAt ? Date.parse(sim.lastResetAt) : 0;
           const eligibleLocal =
             resetMs > 0
-              ? localBets.filter((b) => !b.createdAt || Date.parse(b.createdAt) > resetMs)
+              ? localBets.filter((b) => b.createdAt && Date.parse(b.createdAt) > resetMs)
               : localBets;
-          const serverIds = new Set(sim.bets.map((b) => b.id));
+          const serverIds = new Set(validServerBets.map((b) => b.id));
           const sigOf = (b: { raceKey?: string; raceId?: number; betFormat: string; selection: number[] }) => {
             const ordered = b.betFormat === 'COUPLE_ORDRE' || b.betFormat === 'TRIO_ORDRE' || b.betFormat === 'TIERCE' || b.betFormat === 'QUARTE_PLUS' || b.betFormat === 'SUPER4';
             const nums = ordered ? [...b.selection] : [...b.selection].sort((x, y) => x - y);
             const rk = (b.raceKey || '').trim().toUpperCase() || String(b.raceId || '');
             return `${rk}|${b.betFormat}|${nums.join('-')}`;
           };
-          const serverSigs = new Set(sim.bets.map(sigOf));
+          const serverSigs = new Set(validServerBets.map(sigOf));
           const missingOnServer = eligibleLocal.filter((b) => {
             if (serverIds.has(b.id)) return false;
             const sig = sigOf(b);
@@ -471,13 +511,11 @@ export default function App() {
             serverSigs.add(sig);
             return true;
           });
-          if (missingOnServer.length > 0) {
-            const restored = await restoreSimulationBets(eligibleLocal);
-            if (restored.bets.length > 0 || resetMs > 0) {
-              saveLocalSimulationBets(restored.bets);
-            }
-          } else if (sim.bets.length > 0 || resetMs > 0) {
-            saveLocalSimulationBets(sim.bets);
+          if (missingOnServer.length > 0 || serverHasPreResetBets || serverNeedsResetTimestamp) {
+            const restored = await restoreSimulationBets(eligibleLocal, effectiveResetIso);
+            saveLocalSimulationBets(restored.bets, restored.lastResetAt ?? effectiveResetIso);
+          } else if (validServerBets.length > 0 || resetMs > 0) {
+            saveLocalSimulationBets(validServerBets, effectiveResetIso);
           }
         } catch {
           // keep existing local bets untouched on transient error

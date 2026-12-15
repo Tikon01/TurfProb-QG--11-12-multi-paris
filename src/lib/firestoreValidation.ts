@@ -101,6 +101,8 @@ export interface SanitizedEngineSettingsPayload {
   autoValidateLeadSeconds?: number;
   maxDailyAutoStakeEur?: number;
   autoLossLimitPct?: number;
+  notifyNtfyEnabled?: boolean;
+  notifyNtfyTopic?: string;
   configSavedAt: string;
   userCustomized: boolean;
 }
@@ -177,6 +179,13 @@ export function sanitizeEngineSettingsForFirestore(
   }
   if (typeof cfg.autoLossLimitPct === 'number' && Number.isFinite(cfg.autoLossLimitPct)) {
     out.autoLossLimitPct = Number(clampNum(cfg.autoLossLimitPct, 0, 0.8, 0).toFixed(2));
+  }
+  if (typeof cfg.notifyNtfyEnabled === 'boolean') {
+    out.notifyNtfyEnabled = cfg.notifyNtfyEnabled;
+  }
+  if (typeof cfg.notifyNtfyTopic === 'string') {
+    const trimmed = cfg.notifyNtfyTopic.trim().slice(0, 64);
+    out.notifyNtfyTopic = /^[a-zA-Z0-9_-]{6,64}$/.test(trimmed) ? trimmed : '';
   }
 
   return out;

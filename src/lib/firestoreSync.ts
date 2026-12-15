@@ -25,11 +25,13 @@ import {
 interface CachedCloudBetMeta {
   status: 'PENDING' | 'WON' | 'LOST';
   signature: string;
+  createdMs: number;
 }
 
 const cloudBetCache = new Map<string, Map<string, CachedCloudBetMeta>>();
 const hydratedUids = new Set<string>();
 const uidQueueMap = new Map<string, Promise<void>>();
+const ensuredUserProfileResetMap = new Map<string, string | null>();
 
 function enqueueUidTask<T>(uid: string, task: () => Promise<T>): Promise<T> {
   const prev = uidQueueMap.get(uid) ?? Promise.resolve();
@@ -53,8 +55,35 @@ function getUidCache(uid: string): Map<string, CachedCloudBetMeta> {
   return m;
 }
 
-function betSignature(bet: Pick<SimulationBet, 'status' | 'payoutReturn' | 'netProfit' | 'winRank'>): string {
-  return `${bet.status}|${bet.payoutReturn}|${bet.netProfit}|${bet.winRank ?? ''}`;
+function betSignature(
+  bet: Pick<
+    SimulationBet,
+    | 'status'
+    | 'payoutReturn'
+    | 'netProfit'
+    | 'winRank'
+    | 'oddsAtBet'
+    | 'modelProb'
+    | 'evExpected'
+    | 'kellyRecommended'
+    | 'isRecommended'
+    | 'raceStartTime'
+    | 'frozenAt'
+  >,
+): string {
+  return [
+    bet.status,
+    bet.oddsAtBet,
+    bet.modelProb,
+    bet.evExpected,
+    bet.kellyRecommended,
+    bet.isRecommended ?? false,
+    bet.raceStartTime ?? '',
+    bet.frozenAt ?? '',
+    bet.payoutReturn,
+    bet.netProfit,
+    bet.winRank ?? '',
+  ].join('|');
 }
 
 export async function signInWithGoogleCloud(): Promise<User> {
@@ -65,7 +94,17 @@ export async function signInWithGoogleCloud(): Promise<User> {
 export async function signOutFromGoogleCloud(): Promise<void> {
   cloudBetCache.clear();
   hydratedUids.clear();
+  ensuredUserProfileResetMap.clear();
   await signOut(auth);
+}
+
+function pickNewerResetAt(a: string | null | undefined, b: string | null | undefined): string | null {
+  const msA = a ? Date.parse(a) : 0;
+  const msB = b ? Date.parse(b) : 0;
+  const validA = Number.isFinite(msA) ? msA : 0;
+  const validB = Number.isFinite(msB) ? msB : 0;
+  if (validA === 0 && validB === 0) return a ?? b ?? null;
+  return validB >= validA ? (b ?? null) : (a ?? null);
 }
 
 async function ensureUserProfileUnlocked(
@@ -98,7 +137,9 @@ async function ensureUserProfileUnlocked(
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, path);
     }
-    return { lastSimResetAt: profileData.lastSimResetAt ?? null };
+    const createdReset = profileData.lastSimResetAt ?? null;
+    ensuredUserProfileResetMap.set(user.uid, createdReset);
+    return { lastSimResetAt: createdReset };
   }
 
   const existingData = snap.data() as {
@@ -106,13 +147,12 @@ async function ensureUserProfileUnlocked(
     email?: string;
     lastSimResetAt?: string | null;
   };
-  const nextResetAt =
-    lastSimResetAt !== undefined ? lastSimResetAt : (existingData.lastSimResetAt ?? null);
+  const nextResetAt = pickNewerResetAt(existingData.lastSimResetAt ?? null, profileData.lastSimResetAt ?? null);
 
   const needsProfileUpdate =
     existingData.displayName !== profileData.displayName ||
     existingData.email !== profileData.email ||
-    (lastSimResetAt !== undefined && existingData.lastSimResetAt !== lastSimResetAt);
+    (nextResetAt !== null && existingData.lastSimResetAt !== nextResetAt);
 
   if (needsProfileUpdate) {
     try {
@@ -127,6 +167,7 @@ async function ensureUserProfileUnlocked(
     }
   }
 
+  ensuredUserProfileResetMap.set(user.uid, nextResetAt);
   return { lastSimResetAt: nextResetAt };
 }
 
@@ -169,7 +210,12 @@ function mapCloudBetDocs(uid: string, docs: Array<{ id: string; data: () => Reco
         frozenAt: String(r.frozenAt || ''),
         createdAt: String(r.betCreatedAt || new Date().toISOString()),
       };
-      cache.set(bet.id, { status: bet.status, signature: betSignature(bet) });
+      const createdMs = Date.parse(bet.createdAt);
+      cache.set(bet.id, {
+        status: bet.status,
+        signature: betSignature(bet),
+        createdMs: Number.isFinite(createdMs) ? createdMs : 0,
+      });
       return bet;
     })
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
@@ -273,6 +319,12 @@ export async function loadCloudWorkspace(user: User): Promise<LoadedCloudWorkspa
         ...(typeof raw.autoLossLimitPct === 'number'
           ? { autoLossLimitPct: raw.autoLossLimitPct }
           : {}),
+        ...(typeof raw.notifyNtfyEnabled === 'boolean'
+          ? { notifyNtfyEnabled: raw.notifyNtfyEnabled }
+          : {}),
+        ...(typeof raw.notifyNtfyTopic === 'string'
+          ? { notifyNtfyTopic: raw.notifyNtfyTopic }
+          : {}),
       };
     }
 
@@ -344,14 +396,30 @@ export async function syncSimulationBetsToCloud(
   lastSimResetAt?: string | null,
 ): Promise<number> {
   return enqueueUidTask(user.uid, async () => {
-    await ensureUserProfileUnlocked(user, lastSimResetAt);
+    const cachedReset = ensuredUserProfileResetMap.get(user.uid) ?? null;
+    const reqResetMs = lastSimResetAt ? Date.parse(lastSimResetAt) : 0;
+    const cachedResetMs = cachedReset ? Date.parse(cachedReset) : 0;
+    const hasNewerReset =
+      lastSimResetAt !== undefined &&
+      Number.isFinite(reqResetMs) &&
+      reqResetMs > (Number.isFinite(cachedResetMs) ? cachedResetMs : 0);
+
+    let effectiveResetIso = cachedReset;
+    if (!ensuredUserProfileResetMap.has(user.uid) || hasNewerReset) {
+      const profile = await ensureUserProfileUnlocked(user, lastSimResetAt);
+      effectiveResetIso = profile.lastSimResetAt;
+    }
 
     if (!hydratedUids.has(user.uid)) {
       await fetchAndCacheCloudBets(user);
     }
 
     const cache = getUidCache(user.uid);
-    const resetMs = lastSimResetAt ? Date.parse(lastSimResetAt) : 0;
+    const effectiveResetMs = effectiveResetIso ? Date.parse(effectiveResetIso) : 0;
+    const resetMs = Math.max(
+      Number.isFinite(reqResetMs) ? reqResetMs : 0,
+      Number.isFinite(effectiveResetMs) ? effectiveResetMs : 0,
+    );
 
     const committedUpdates: Array<() => void> = [];
     let batch = writeBatch(db);
@@ -373,10 +441,24 @@ export async function syncSimulationBetsToCloud(
       }
     };
 
+    // Purge any stale cached pre-reset bets still sitting in Firestore
+    if (resetMs > 0) {
+      for (const [id, meta] of cache.entries()) {
+        if (meta.createdMs <= resetMs) {
+          batch.delete(doc(db, 'users', user.uid, 'simulationBets', id));
+          batchOps += 1;
+          writtenCount += 1;
+          committedUpdates.push(() => cache.delete(id));
+          await flushIfNeeded();
+        }
+      }
+    }
+
     const eligible = bets
       .filter((b) => {
         if (!b?.id) return false;
-        if (resetMs > 0 && b.createdAt && Date.parse(b.createdAt) <= resetMs) return false;
+        const createdMs = b.createdAt ? Date.parse(b.createdAt) : NaN;
+        if (resetMs > 0 && (!Number.isFinite(createdMs) || createdMs <= resetMs)) return false;
         return true;
       })
       .slice(0, 500);
@@ -396,7 +478,9 @@ export async function syncSimulationBetsToCloud(
       }
 
       const cached = cache.get(sanitized.betId);
-      const sig = betSignature(bet);
+      const sig = betSignature(sanitized);
+      const createdMs = Date.parse(sanitized.betCreatedAt);
+      const safeCreatedMs = Number.isFinite(createdMs) ? createdMs : 0;
 
       if (!cached) {
         const ref = doc(db, 'users', user.uid, 'simulationBets', sanitized.betId);
@@ -408,23 +492,44 @@ export async function syncSimulationBetsToCloud(
         batchOps += 1;
         writtenCount += 1;
         committedUpdates.push(() =>
-          cache.set(sanitized.betId, { status: sanitized.status, signature: sig }),
+          cache.set(sanitized.betId, {
+            status: sanitized.status,
+            signature: sig,
+            createdMs: safeCreatedMs,
+          }),
         );
         await flushIfNeeded();
-      } else if (cached.status === 'PENDING' && sanitized.status !== 'PENDING' && cached.signature !== sig) {
-        // Terminal State Locking: only transition PENDING -> WON/LOST
+      } else if (cached.status === 'PENDING' && cached.signature !== sig) {
+        // Terminal State Locking: while PENDING in Firestore, sync live odds/proba/EV or settle to WON/LOST
         const ref = doc(db, 'users', user.uid, 'simulationBets', sanitized.betId);
-        batch.update(ref, {
+        const updatePayload: Record<string, unknown> = {
+          raceId: sanitized.raceId,
+          oddsAtBet: sanitized.oddsAtBet,
+          modelProb: sanitized.modelProb,
+          evExpected: sanitized.evExpected,
+          kellyRecommended: sanitized.kellyRecommended,
+          frozenAt: sanitized.frozenAt,
           status: sanitized.status,
           winRank: sanitized.winRank ?? null,
           payoutReturn: sanitized.payoutReturn,
           netProfit: sanitized.netProfit,
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (sanitized.raceStartTime !== undefined) {
+          updatePayload.raceStartTime = sanitized.raceStartTime;
+        }
+        if (sanitized.isRecommended !== undefined) {
+          updatePayload.isRecommended = sanitized.isRecommended;
+        }
+        batch.update(ref, updatePayload);
         batchOps += 1;
         writtenCount += 1;
         committedUpdates.push(() =>
-          cache.set(sanitized.betId, { status: sanitized.status, signature: sig }),
+          cache.set(sanitized.betId, {
+            status: sanitized.status,
+            signature: sig,
+            createdMs: safeCreatedMs,
+          }),
         );
         await flushIfNeeded();
       }
@@ -503,32 +608,38 @@ export async function resetSimulationPortfolioInCloud(user: User, resetAtIso: st
     const path = `users/${user.uid}/simulationBets`;
     const cache = getUidCache(user.uid);
 
-    const q = query(
-      collection(db, 'users', user.uid, 'simulationBets'),
-      where('ownerId', '==', user.uid),
-      limit(500),
-    );
-    let snap;
-    try {
-      snap = await getDocs(q);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, path);
+    while (true) {
+      const q = query(
+        collection(db, 'users', user.uid, 'simulationBets'),
+        where('ownerId', '==', user.uid),
+        limit(400),
+      );
+      let snap;
+      try {
+        snap = await getDocs(q);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+
+      if (snap.empty) {
+        break;
+      }
+
+      const batch = writeBatch(db);
+      for (const d of snap.docs) {
+        batch.delete(d.ref);
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, path);
+      }
+      if (snap.size < 400) {
+        break;
+      }
     }
 
-    if (snap.empty) {
-      cache.clear();
-      return;
-    }
-
-    const batch = writeBatch(db);
-    for (const d of snap.docs) {
-      batch.delete(d.ref);
-    }
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
     cache.clear();
+    hydratedUids.add(user.uid);
   });
 }

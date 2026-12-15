@@ -57,6 +57,10 @@ test('firestore.rules enforces Eight Pillars security invariants', () => {
   assert.match(rules, /incoming\(\)\.createdAt == request\.time/);
   assert.match(rules, /incoming\(\)\.updatedAt == request\.time/);
   assert.match(rules, /existing\(\)\.status == 'PENDING'/);
+  assert.match(rules, /incoming\(\)\.stake == existing\(\)\.stake/);
+  assert.match(rules, /incoming\(\)\.selection == existing\(\)\.selection/);
+  assert.match(rules, /'oddsAtBet'/);
+  assert.match(rules, /'modelProb'/);
   assert.match(rules, /allow list: if isOwner\(userId\) && existing\(\)\.ownerId == request\.auth\.uid;/);
 
   for (const colPath of Object.keys(blueprint.firestore)) {

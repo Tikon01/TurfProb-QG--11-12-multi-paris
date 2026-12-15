@@ -81,6 +81,8 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   autoValidateLeadSeconds: 60,
   maxDailyAutoStakeEur: 0,
   autoLossLimitPct: 0,
+  notifyNtfyEnabled: false,
+  notifyNtfyTopic: '',
 };
 
 interface DisciplineModel {

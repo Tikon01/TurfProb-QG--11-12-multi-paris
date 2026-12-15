@@ -89,6 +89,8 @@
         "autoValidateLeadSeconds": { "type": "number" },
         "maxDailyAutoStakeEur": { "type": "number" },
         "autoLossLimitPct": { "type": "number" },
+        "notifyNtfyEnabled": { "type": "boolean" },
+        "notifyNtfyTopic": { "type": "string", "maxLength": 64 },
         "configSavedAt": {
           "type": "string",
           "maxLength": 40

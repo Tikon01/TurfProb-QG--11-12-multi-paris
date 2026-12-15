@@ -55,6 +55,8 @@ export interface EngineConfig {
   autoValidateLeadSeconds?: number;
   maxDailyAutoStakeEur?: number;
   autoLossLimitPct?: number;
+  notifyNtfyEnabled?: boolean;
+  notifyNtfyTopic?: string;
 }
 
 export type TacticalRole =
