@@ -5,7 +5,6 @@ import {
   Calculator,
   Cloud,
   CloudOff,
-  Database,
   Flag,
   KeyRound,
   Layers,
@@ -28,6 +27,7 @@ import {
   fmtInt,
   fmtLastSync,
   fmtPct,
+  loadLocalDeletedBetIds,
   loadLocalEngineConfig,
   loadLocalSimResetAt,
   loadLocalSimulationBets,
@@ -35,6 +35,7 @@ import {
   onAuthUnauthorized,
   onSimulationMutation,
   recalibrateEngine,
+  recordLocalDeletedBetIds,
   restoreSimulationBets,
   saveEngineConfig,
   saveLocalEngineConfig,
@@ -60,7 +61,7 @@ import { RacesView } from './components/RacesView';
 import { AuditCalibrationView } from './components/AuditCalibrationView';
 import { WalkForwardLabView } from './components/WalkForwardLabView';
 import { SimulatorView } from './components/SimulatorView';
-import { SqlSchemaView } from './components/SqlSchemaView';
+import { getBetSelectionSignature } from './lib/pmuRules';
 
 const FILTERS_STORAGE_KEY = 'turfprob_race_filters_v1';
 const DEFAULT_RACE_FILTERS: RaceFiltersState = {
@@ -86,7 +87,7 @@ function loadSavedRaceFilters(): RaceFiltersState {
   }
 }
 
-type TabKey = 'overview' | 'multibet' | 'races' | 'audit' | 'lab' | 'simulator' | 'sql';
+type TabKey = 'overview' | 'multibet' | 'races' | 'audit' | 'lab' | 'simulator';
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof BarChart3 }> = [
   { key: 'overview', label: 'Vue d’ensemble', icon: BarChart3 },
@@ -95,7 +96,6 @@ const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof BarChart3 }> =
   { key: 'audit', label: 'Audit & Calibration', icon: Scale },
   { key: 'lab', label: 'Moteur Walk-Forward', icon: SlidersHorizontal },
   { key: 'simulator', label: 'Simulateur', icon: Calculator },
-  { key: 'sql', label: 'Base SQL V2', icon: Database },
 ];
 
 type AuthPhase = 'checking' | 'setup' | 'login' | 'authenticated';
@@ -113,6 +113,7 @@ export default function App() {
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
   const cloudInitializedUidRef = useRef<string | null>(null);
   const summaryRef = useRef<TrackRecordSummary | null>(null);
+  const resyncingAfterRestartRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [summary, setSummary] = useState<TrackRecordSummary | null>(null);
@@ -243,6 +244,10 @@ export default function App() {
         }
 
         const sim = await fetchSimulationBets(false);
+        if (Array.isArray(sim.deletedBetIds) && sim.deletedBetIds.length > 0) {
+          recordLocalDeletedBetIds(sim.deletedBetIds);
+        }
+        const deletedIds = loadLocalDeletedBetIds();
         const serverResetMs = sim.lastResetAt ? Date.parse(sim.lastResetAt) : 0;
         const cloudResetMs = cloud.lastSimResetAt ? Date.parse(cloud.lastSimResetAt) : 0;
         const localResetIso = loadLocalSimResetAt();
@@ -258,13 +263,23 @@ export default function App() {
           saveLocalSimResetAt(effectiveResetIso);
         }
 
-        const validServerBets =
-          effectiveResetMs > 0
-            ? sim.bets.filter((b) => b.createdAt && Date.parse(b.createdAt) > effectiveResetMs)
-            : sim.bets;
+        const validServerBets = sim.bets.filter((b) => {
+          if (deletedIds.has(b.id)) return false;
+          if (effectiveResetMs > 0) {
+            return Boolean(b.createdAt && Date.parse(b.createdAt) > effectiveResetMs);
+          }
+          return true;
+        });
         const serverHasPreResetBets = validServerBets.length !== sim.bets.length;
         const serverNeedsResetTimestamp =
           effectiveResetMs > (Number.isFinite(serverResetMs) ? serverResetMs : 0);
+
+        const zombieCloudBets = cloud.bets.filter((b) => deletedIds.has(b.id));
+        if (zombieCloudBets.length > 0) {
+          await Promise.allSettled(
+            zombieCloudBets.map((zb) => deleteSimulationBetFromCloud(user, zb.id)),
+          );
+        }
 
         const serverIds = new Set(validServerBets.map((b) => b.id));
         const sigOf = (b: { raceKey?: string; raceId?: number; betFormat: string; selection: number[] }) => {
@@ -275,6 +290,7 @@ export default function App() {
         };
         const serverSigs = new Set(validServerBets.map(sigOf));
         const missingOnServer = cloud.bets.filter((b) => {
+          if (deletedIds.has(b.id)) return false;
           if (serverIds.has(b.id)) return false;
           if (effectiveResetMs > 0 && (!b.createdAt || Date.parse(b.createdAt) <= effectiveResetMs)) return false;
           const sig = sigOf(b);
@@ -286,7 +302,7 @@ export default function App() {
         let mergedBets = validServerBets;
         if (missingOnServer.length > 0 || serverHasPreResetBets || serverNeedsResetTimestamp) {
           const restored = await restoreSimulationBets([...validServerBets, ...missingOnServer], effectiveResetIso);
-          mergedBets = restored.bets;
+          mergedBets = restored.bets.filter((b) => !deletedIds.has(b.id));
         }
         saveLocalSimulationBets(mergedBets, effectiveResetIso);
 
@@ -359,7 +375,7 @@ export default function App() {
         } else if (ev.type === 'DELETE_BET') {
           await deleteSimulationBetFromCloud(firebaseUser, ev.betId);
         } else if (ev.type === 'CLEAR_PENDING') {
-          await clearPendingBetsFromCloud(firebaseUser, []);
+          await clearPendingBetsFromCloud(firebaseUser, ev.deletedIds ?? []);
         } else if (ev.type === 'RESET_PORTFOLIO') {
           await resetSimulationPortfolioInCloud(firebaseUser, ev.resetAt);
         }
@@ -420,11 +436,16 @@ export default function App() {
         // Restore saved Walk-Forward settings: NEVER overwrite a user-customized config with server defaults
         const savedCfg = loadLocalEngineConfig();
         const serverCustomized = Boolean(data.configUserCustomized);
+        const localSavedMs = savedCfg?.savedAt ? Date.parse(savedCfg.savedAt) : 0;
+        const serverSavedMs = data.configSavedAt ? Date.parse(data.configSavedAt) : 0;
+        const isLocalNewer =
+          Number.isFinite(localSavedMs) &&
+          localSavedMs > 0 &&
+          (!Number.isFinite(serverSavedMs) || serverSavedMs <= 0 || localSavedMs > serverSavedMs + 1000);
         const shouldPushLocalToServer = Boolean(
           savedCfg &&
             savedCfg.userCustomized &&
-            (!serverCustomized ||
-              (savedCfg.savedAt && (!data.configSavedAt || savedCfg.savedAt > data.configSavedAt))),
+            (!serverCustomized || isLocalNewer),
         );
 
         if (savedCfg && shouldPushLocalToServer) {
@@ -434,25 +455,34 @@ export default function App() {
                 savedCfg.config,
                 'Restauration automatique des réglages sauvegardés',
               );
+              saveLocalEngineConfig(
+                data.config,
+                data.configSavedAt ?? savedCfg.savedAt ?? new Date().toISOString(),
+                true,
+              );
             } else {
               const saved = await saveEngineConfig(savedCfg.config);
+              const syncedTs = saved.configSavedAt ?? savedCfg.savedAt ?? new Date().toISOString();
+              saveLocalEngineConfig(saved.config, syncedTs, true);
               data = {
                 ...data,
                 config: saved.config,
                 configPersisted: true,
                 configUserCustomized: true,
-                configSavedAt: saved.configSavedAt ?? savedCfg.savedAt,
+                configSavedAt: syncedTs,
               };
             }
           } catch {
             try {
               const saved = await saveEngineConfig(savedCfg.config);
+              const syncedTs = saved.configSavedAt ?? savedCfg.savedAt ?? new Date().toISOString();
+              saveLocalEngineConfig(saved.config, syncedTs, true);
               data = {
                 ...data,
                 config: saved.config,
                 configPersisted: true,
                 configUserCustomized: true,
-                configSavedAt: saved.configSavedAt ?? savedCfg.savedAt,
+                configSavedAt: syncedTs,
               };
             } catch {
               data = {
@@ -471,6 +501,10 @@ export default function App() {
         // Restore saved simulation portfolio/bets BEFORE rendering views so history never flashes empty
         try {
           const sim = await fetchSimulationBets(false);
+          if (Array.isArray(sim.deletedBetIds) && sim.deletedBetIds.length > 0) {
+            recordLocalDeletedBetIds(sim.deletedBetIds);
+          }
+          const deletedIds = loadLocalDeletedBetIds();
           const serverResetMs = sim.lastResetAt ? Date.parse(sim.lastResetAt) : 0;
           const localResetIso = loadLocalSimResetAt();
           const localResetMs = localResetIso ? Date.parse(localResetIso) : 0;
@@ -483,28 +517,28 @@ export default function App() {
             saveLocalSimResetAt(effectiveResetIso);
           }
 
-          const validServerBets =
-            resetMs > 0
-              ? sim.bets.filter((b) => b.createdAt && Date.parse(b.createdAt) > resetMs)
-              : sim.bets;
+          const validServerBets = sim.bets.filter((b) => {
+            if (deletedIds.has(b.id)) return false;
+            if (resetMs > 0) {
+              return Boolean(b.createdAt && Date.parse(b.createdAt) > resetMs);
+            }
+            return true;
+          });
           const serverHasPreResetBets = validServerBets.length !== sim.bets.length;
           const serverNeedsResetTimestamp =
             resetMs > (Number.isFinite(serverResetMs) ? serverResetMs : 0);
 
-          const localBets = loadLocalSimulationBets();
+          const localBets = loadLocalSimulationBets().filter((b) => !deletedIds.has(b.id));
           const eligibleLocal =
             resetMs > 0
               ? localBets.filter((b) => b.createdAt && Date.parse(b.createdAt) > resetMs)
               : localBets;
           const serverIds = new Set(validServerBets.map((b) => b.id));
-          const sigOf = (b: { raceKey?: string; raceId?: number; betFormat: string; selection: number[] }) => {
-            const ordered = b.betFormat === 'COUPLE_ORDRE' || b.betFormat === 'TRIO_ORDRE' || b.betFormat === 'TIERCE' || b.betFormat === 'QUARTE_PLUS' || b.betFormat === 'SUPER4';
-            const nums = ordered ? [...b.selection] : [...b.selection].sort((x, y) => x - y);
-            const rk = (b.raceKey || '').trim().toUpperCase() || String(b.raceId || '');
-            return `${rk}|${b.betFormat}|${nums.join('-')}`;
-          };
+          const sigOf = (b: { raceKey?: string; raceId?: number; betFormat: string; selection: number[] }) =>
+            getBetSelectionSignature(b, b.betFormat, b.selection);
           const serverSigs = new Set(validServerBets.map(sigOf));
           const missingOnServer = eligibleLocal.filter((b) => {
+            if (deletedIds.has(b.id)) return false;
             if (serverIds.has(b.id)) return false;
             const sig = sigOf(b);
             if (serverSigs.has(sig)) return false;
@@ -512,8 +546,14 @@ export default function App() {
             return true;
           });
           if (missingOnServer.length > 0 || serverHasPreResetBets || serverNeedsResetTimestamp) {
-            const restored = await restoreSimulationBets(eligibleLocal, effectiveResetIso);
-            saveLocalSimulationBets(restored.bets, restored.lastResetAt ?? effectiveResetIso);
+            const restored = await restoreSimulationBets(
+              [...validServerBets, ...missingOnServer],
+              effectiveResetIso,
+            );
+            saveLocalSimulationBets(
+              restored.bets.filter((b) => !deletedIds.has(b.id)),
+              restored.lastResetAt ?? effectiveResetIso,
+            );
           } else if (validServerBets.length > 0 || resetMs > 0) {
             saveLocalSimulationBets(validServerBets, effectiveResetIso);
           }
@@ -544,9 +584,150 @@ export default function App() {
     return () => clearInterval(id);
   }, [authPhase, summary !== null, handleGlobalPmuSync]);
 
+  // Lightweight 15s keepalive + cold-start recovery across all tabs so pre-start auto-bet & notifications stay active
+  useEffect(() => {
+    if (authPhase !== 'authenticated' || !summary) return;
+    let active = true;
+    let lastHeartbeatMs = 0;
+
+    const runHeartbeat = async () => {
+      const now = Date.now();
+      if (now - lastHeartbeatMs < 5_000) return;
+      lastHeartbeatMs = now;
+      try {
+        const health = await fetchHealth();
+        if (!active || !health.ready) return;
+
+        const savedCfg = loadLocalEngineConfig();
+        const serverSavedMs = health.configSavedAt ? Date.parse(health.configSavedAt) : 0;
+        const localSavedMs = savedCfg?.savedAt ? Date.parse(savedCfg.savedAt) : 0;
+        const needsConfigRestore = Boolean(
+          savedCfg &&
+            savedCfg.userCustomized &&
+            (!health.configUserCustomized ||
+              (Number.isFinite(localSavedMs) &&
+                localSavedMs > 0 &&
+                (!Number.isFinite(serverSavedMs) || serverSavedMs <= 0 || localSavedMs > serverSavedMs + 1000))),
+        );
+
+        const deletedIds = loadLocalDeletedBetIds();
+        const resetIso = loadLocalSimResetAt();
+        const resetMs = resetIso ? Date.parse(resetIso) : 0;
+        const eligibleLocalBets = loadLocalSimulationBets().filter((b) => {
+          if (deletedIds.has(b.id)) return false;
+          if (resetMs > 0 && (!b.createdAt || Date.parse(b.createdAt) <= resetMs)) return false;
+          return true;
+        });
+        const needsBetsRestore =
+          typeof health.betsCount === 'number' && eligibleLocalBets.length > health.betsCount;
+
+        if ((needsConfigRestore || needsBetsRestore) && !resyncingAfterRestartRef.current) {
+          resyncingAfterRestartRef.current = true;
+          try {
+            if (needsConfigRestore && savedCfg) {
+              try {
+                const updated = await recalibrateEngine(
+                  savedCfg.config,
+                  'Synchronisation automatique après redémarrage serveur',
+                );
+                if (!active) return;
+                saveLocalEngineConfig(
+                  updated.config,
+                  updated.configSavedAt ?? new Date().toISOString(),
+                  true,
+                );
+                setSummary(updated);
+              } catch {
+                const saved = await saveEngineConfig(savedCfg.config);
+                if (!active) return;
+                saveLocalEngineConfig(
+                  saved.config,
+                  saved.configSavedAt ?? new Date().toISOString(),
+                  true,
+                );
+                if (saved.summary) {
+                  setSummary(saved.summary);
+                }
+              }
+            }
+            if (needsBetsRestore) {
+              const sim = await fetchSimulationBets(false);
+              if (Array.isArray(sim.deletedBetIds) && sim.deletedBetIds.length > 0) {
+                recordLocalDeletedBetIds(sim.deletedBetIds);
+              }
+              const latestDeletedIds = loadLocalDeletedBetIds();
+              const serverResetMs = sim.lastResetAt ? Date.parse(sim.lastResetAt) : 0;
+              const effectiveResetMs = Math.max(
+                Number.isFinite(resetMs) ? resetMs : 0,
+                Number.isFinite(serverResetMs) ? serverResetMs : 0,
+              );
+              const effectiveResetIso =
+                effectiveResetMs > 0 ? new Date(effectiveResetMs).toISOString() : null;
+              if (effectiveResetIso) {
+                saveLocalSimResetAt(effectiveResetIso);
+              }
+              const serverIds = new Set(sim.bets.map((b) => b.id));
+              const serverSigs = new Set(
+                sim.bets.map((b) => getBetSelectionSignature(b, b.betFormat, b.selection)),
+              );
+              const missing = eligibleLocalBets.filter((b) => {
+                if (latestDeletedIds.has(b.id)) return false;
+                if (effectiveResetMs > 0 && (!b.createdAt || Date.parse(b.createdAt) <= effectiveResetMs)) {
+                  return false;
+                }
+                if (serverIds.has(b.id)) return false;
+                const sig = getBetSelectionSignature(b, b.betFormat, b.selection);
+                if (serverSigs.has(sig)) return false;
+                serverSigs.add(sig);
+                return true;
+              });
+              if (missing.length > 0) {
+                const restored = await restoreSimulationBets([...sim.bets, ...missing], effectiveResetIso);
+                saveLocalSimulationBets(
+                  restored.bets.filter((b) => !latestDeletedIds.has(b.id)),
+                  restored.lastResetAt ?? effectiveResetIso,
+                );
+              }
+            }
+            if (active) {
+              setSyncVersion((v) => v + 1);
+            }
+          } catch {
+            // keep running on transient error
+          } finally {
+            resyncingAfterRestartRef.current = false;
+          }
+        }
+      } catch {
+        // ignore transient keepalive error
+      }
+    };
+
+    const id = setInterval(() => {
+      void runHeartbeat();
+    }, 15_000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void runHeartbeat();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      active = false;
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [authPhase, summary !== null]);
+
   const handleEngineConfigDraftSaved = useCallback(
     (cfg: EngineConfig, nextSummary?: TrackRecordSummary | null) => {
-      const ts = saveLocalEngineConfig(cfg, new Date().toISOString(), true);
+      const ts = saveLocalEngineConfig(
+        cfg,
+        nextSummary?.configSavedAt || new Date().toISOString(),
+        true,
+      );
       if (nextSummary) {
         setSummary(nextSummary);
       } else {
@@ -958,7 +1139,6 @@ export default function App() {
                   onEngineConfigUpdated={handleEngineConfigDraftSaved}
                 />
               )}
-              {activeTab === 'sql' && <SqlSchemaView />}
             </>
           )}
         </main>

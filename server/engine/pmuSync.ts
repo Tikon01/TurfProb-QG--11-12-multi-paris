@@ -6,17 +6,6 @@ import type { LoadedDataset, RawRace, RawRunner } from './csvLoader.ts';
 const PMU_BASE = 'https://online.turfinfo.api.pmu.fr/rest/client/61/programme';
 const CACHE_PATH = path.resolve(process.cwd(), 'data', 'pmu-live-cache.json');
 
-let activePmuPool: PmuPool = 'OFFLINE';
-
-export function getPmuPool(): PmuPool {
-  return activePmuPool;
-}
-
-export function setPmuPool(_pool: PmuPool): void {
-  // Always display official PMU odds (OFFLINE pool); INTERNET pool is harvested silently as a predictor
-  activePmuPool = 'OFFLINE';
-}
-
 function pmuUrl(subPath: string, pool: PmuPool = 'OFFLINE'): string {
   const clean = subPath.startsWith('/') ? subPath : `/${subPath}`;
   if (pool === 'INTERNET') return `${PMU_BASE}${clean}?specialisation=INTERNET`;
@@ -115,7 +104,7 @@ function parseOptionalTrend(rapportObj: any): number | undefined {
   return Number.isFinite(v) ? Number(v.toFixed(2)) : undefined;
 }
 
-export function loadPmuCache(pool: PmuPool = activePmuPool): RawRace[] {
+export function loadPmuCache(pool: PmuPool = 'OFFLINE'): RawRace[] {
   try {
     if (!fs.existsSync(CACHE_PATH)) return [];
     const parsed = JSON.parse(fs.readFileSync(CACHE_PATH, 'utf8'));
@@ -135,11 +124,13 @@ export function loadPmuCache(pool: PmuPool = activePmuPool): RawRace[] {
   }
 }
 
-function savePmuCache(races: RawRace[], pool: PmuPool = activePmuPool): void {
+function savePmuCache(races: RawRace[], pool: PmuPool = 'OFFLINE'): void {
   try {
     const dir = path.dirname(CACHE_PATH);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(CACHE_PATH, JSON.stringify({ version: CACHE_VERSION, pool, races }), 'utf8');
+    const tmpPath = `${CACHE_PATH}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ version: CACHE_VERSION, pool, races }), 'utf8');
+    fs.renameSync(tmpPath, CACHE_PATH);
   } catch (err) {
     console.error('[PMU Sync] Failed to persist live cache:', err);
   }
@@ -338,7 +329,7 @@ export async function syncPmuWithDataset(
   let newPastFinishes = 0;
   let newlyFinishedToday = 0;
   const touchedRacesForCache = new Map<string, RawRace>();
-  for (const cr of loadPmuCache(activePmuPool)) touchedRacesForCache.set(cr.raceKey, cr);
+  for (const cr of loadPmuCache('OFFLINE')) touchedRacesForCache.set(cr.raceKey, cr);
 
   const syncedDates: string[] = [];
 
@@ -825,9 +816,9 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
     }
     if (persistCache) {
       const cacheMap = new Map<string, RawRace>();
-      for (const cr of loadPmuCache(activePmuPool)) cacheMap.set(cr.raceKey, cr);
+      for (const cr of loadPmuCache('OFFLINE')) cacheMap.set(cr.raceKey, cr);
       cacheMap.set(race.raceKey, race);
-      savePmuCache(Array.from(cacheMap.values()), activePmuPool);
+      savePmuCache(Array.from(cacheMap.values()), 'OFFLINE');
     }
   }
 
@@ -875,9 +866,9 @@ export async function syncLiveOddsForTodayOpenRaces(dataset: LoadedDataset): Pro
 
   if (changedRaces.length > 0) {
     const cacheMap = new Map<string, RawRace>();
-    for (const cr of loadPmuCache(activePmuPool)) cacheMap.set(cr.raceKey, cr);
+    for (const cr of loadPmuCache('OFFLINE')) cacheMap.set(cr.raceKey, cr);
     for (const r of changedRaces) cacheMap.set(r.raceKey, r);
-    savePmuCache(Array.from(cacheMap.values()), activePmuPool);
+    savePmuCache(Array.from(cacheMap.values()), 'OFFLINE');
   }
 
   return {

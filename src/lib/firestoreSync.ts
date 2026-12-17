@@ -2,6 +2,7 @@ import { signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -69,6 +70,9 @@ function betSignature(
     | 'isRecommended'
     | 'raceStartTime'
     | 'frozenAt'
+    | 'notifiedAt'
+    | 'outcomeReason'
+    | 'outcomeLesson'
   >,
 ): string {
   return [
@@ -83,6 +87,9 @@ function betSignature(
     bet.payoutReturn,
     bet.netProfit,
     bet.winRank ?? '',
+    bet.notifiedAt ?? '',
+    bet.outcomeReason ?? '',
+    bet.outcomeLesson ?? '',
   ].join('|');
 }
 
@@ -209,6 +216,9 @@ function mapCloudBetDocs(uid: string, docs: Array<{ id: string; data: () => Reco
         netProfit: Number(r.netProfit ?? 0),
         frozenAt: String(r.frozenAt || ''),
         createdAt: String(r.betCreatedAt || new Date().toISOString()),
+        ...(typeof r.notifiedAt === 'string' && r.notifiedAt ? { notifiedAt: r.notifiedAt } : {}),
+        ...(typeof r.outcomeReason === 'string' && r.outcomeReason ? { outcomeReason: r.outcomeReason } : {}),
+        ...(typeof r.outcomeLesson === 'string' && r.outcomeLesson ? { outcomeLesson: r.outcomeLesson } : {}),
       };
       const createdMs = Date.parse(bet.createdAt);
       cache.set(bet.id, {
@@ -279,11 +289,11 @@ export async function loadCloudWorkspace(user: User): Promise<LoadedCloudWorkspa
         minEvPlace: Number(raw.minEvPlace ?? 0.015),
         minEvExotic: Number(raw.minEvExotic ?? 0.04),
         maxStakePct: Number(raw.maxStakePct ?? 0.05),
-        bankroll: Number(raw.bankroll ?? 1000),
+        bankroll: Number(raw.bankroll ?? 200),
+        stakeScalePct: typeof raw.stakeScalePct === 'number' ? raw.stakeScalePct : 100,
         enabledFormats: Array.isArray(raw.enabledFormats)
           ? (raw.enabledFormats as EngineConfig['enabledFormats'])
           : ['SIMPLE_GAGNANT', 'SIMPLE_PLACE'],
-        ...(raw.pmuPool === 'OFFLINE' || raw.pmuPool === 'INTERNET' ? { pmuPool: raw.pmuPool } : {}),
         ...(typeof raw.recommendationOpenness === 'number'
           ? { recommendationOpenness: raw.recommendationOpenness }
           : {}),
@@ -379,9 +389,11 @@ export async function saveEngineSettingsToCloud(
     }
 
     const { ownerId: _ignoredOwner, ...mutableFields } = sanitized;
+    const existingData = existingSnap.data() as Record<string, unknown> | undefined;
     try {
       await updateDoc(ref, {
         ...mutableFields,
+        ...(existingData && 'pmuPool' in existingData ? { pmuPool: deleteField() } : {}),
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
@@ -520,6 +532,15 @@ export async function syncSimulationBetsToCloud(
         }
         if (sanitized.isRecommended !== undefined) {
           updatePayload.isRecommended = sanitized.isRecommended;
+        }
+        if (sanitized.notifiedAt !== undefined) {
+          updatePayload.notifiedAt = sanitized.notifiedAt;
+        }
+        if (sanitized.outcomeReason !== undefined) {
+          updatePayload.outcomeReason = sanitized.outcomeReason;
+        }
+        if (sanitized.outcomeLesson !== undefined) {
+          updatePayload.outcomeLesson = sanitized.outcomeLesson;
         }
         batch.update(ref, updatePayload);
         batchOps += 1;

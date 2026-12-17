@@ -39,8 +39,8 @@ export interface EngineConfig {
   minEvExotic: number;
   maxStakePct: number;
   bankroll: number;
+  stakeScalePct?: number; // 0..100 % — ajustement global des mises souhaitées
   enabledFormats: BetFormat[];
-  pmuPool?: PmuPool;
   recommendationOpenness?: number;
   minBetWinProb?: number;
   // Multi-Paris & Scenario Optimizer parameters
@@ -90,6 +90,8 @@ export interface RunnerSignals {
   driverChange?: boolean;
   supplemented?: boolean;
   signalConsensus?: number;    // 0..100 composite agreement score across all signals
+  consistencyScore?: number;   // Recent musique podium consistency vs consecutive blanks
+  horseResidualEdge?: number;  // Strictly historical out-of-sample horse residual EMA
 }
 
 export interface RunnerPrediction {
@@ -446,7 +448,6 @@ export interface TrackRecordSummary {
   configPersisted?: boolean;
   configUserCustomized?: boolean;
   configSavedAt?: string | null;
-  pmuPool?: PmuPool;
   headline: {
     legacyBrier: number;
     v2RawBrierWin: number;
@@ -503,6 +504,9 @@ export interface SimulationBet {
   netProfit: number;
   frozenAt: string;
   createdAt: string;
+  notifiedAt?: string;
+  outcomeReason?: string;
+  outcomeLesson?: string;
 }
 
 export interface SimulationWallet {

@@ -289,7 +289,7 @@ export function OverviewView({ summary, onNavigate }: OverviewViewProps) {
               Sélecteur multi-paris PMU & dimensionnement Kelly fractionné
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Espérance nette nette de prélèvement PMU, mise plafonnée par la variance propre à chaque format
+              Espérance nette de prélèvement PMU, mise plafonnée par la variance propre à chaque format
             </p>
           </div>
           <button

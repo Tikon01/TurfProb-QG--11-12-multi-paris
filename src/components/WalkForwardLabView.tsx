@@ -12,6 +12,7 @@ import {
   loadLocalEngineConfig,
   recalibrateEngine,
   resetEngine,
+  resetSimulationLossLimit,
   saveEngineConfig,
   saveLocalEngineConfig,
 } from '../lib/api';
@@ -57,22 +58,45 @@ export function WalkForwardLabView({
   const [error, setError] = useState<string | null>(null);
   const [simWalletBankroll, setSimWalletBankroll] = useState<number>(200);
   const [simLossLocked, setSimLossLocked] = useState<boolean>(false);
+  const [simLossBaseline, setSimLossBaseline] = useState<number>(200);
+  const [simLossCurrent, setSimLossCurrent] = useState<number>(0);
+  const [simLossTriggerFloor, setSimLossTriggerFloor] = useState<number | null>(null);
+  const [resettingLossLimit, setResettingLossLimit] = useState<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveSeqRef = useRef(0);
   const pendingSaveRef = useRef(false);
   const latestDraftRef = useRef<EngineConfig>(config);
   const onConfigDraftSavedRef = useRef(onConfigDraftSaved);
 
+  const applySimSnapshot = (res: Awaited<ReturnType<typeof fetchSimulationBets>> | null | undefined) => {
+    if (!res) return;
+    const bk = res.wallet?.currentBankroll;
+    if (typeof bk === 'number' && Number.isFinite(bk) && bk > 0) {
+      setSimWalletBankroll(bk);
+    }
+    const ab = res.autoBetting;
+    setSimLossLocked(Boolean(ab?.lossLimitLocked));
+    if (typeof ab?.lossLimitBaselineBankroll === 'number' && Number.isFinite(ab.lossLimitBaselineBankroll)) {
+      setSimLossBaseline(ab.lossLimitBaselineBankroll);
+    } else if (typeof bk === 'number' && Number.isFinite(bk)) {
+      setSimLossBaseline(bk);
+    }
+    if (typeof ab?.lossLimitCurrentLossEur === 'number' && Number.isFinite(ab.lossLimitCurrentLossEur)) {
+      setSimLossCurrent(ab.lossLimitCurrentLossEur);
+    }
+    setSimLossTriggerFloor(
+      typeof ab?.lossLimitTriggerFloorEur === 'number' && Number.isFinite(ab.lossLimitTriggerFloorEur)
+        ? ab.lossLimitTriggerFloorEur
+        : null,
+    );
+  };
+
   useEffect(() => {
     let active = true;
-    void fetchSimulationBets()
+    void fetchSimulationBets(false)
       .then((res) => {
         if (!active) return;
-        const bk = res?.wallet?.currentBankroll;
-        if (typeof bk === 'number' && Number.isFinite(bk) && bk > 0) {
-          setSimWalletBankroll(bk);
-        }
-        setSimLossLocked(Boolean(res?.autoBetting?.lossLimitLocked));
+        applySimSnapshot(res);
       })
       .catch(() => null);
     return () => {
@@ -101,6 +125,9 @@ export function WalkForwardLabView({
     setConfig((prev) => {
       const next = updater(prev);
       latestDraftRef.current = next;
+      if ((next.autoLossLimitPct ?? 0) <= 0) {
+        setSimLossLocked(false);
+      }
       const localTs = saveLocalEngineConfig(next, new Date().toISOString(), true);
       setSavedAt(localTs);
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -114,6 +141,7 @@ export function WalkForwardLabView({
               saveLocalEngineConfig(res.config, ts, true);
               setSavedAt(ts);
               onConfigDraftSavedRef.current(res.config, res.summary);
+              void fetchSimulationBets(false).then(applySimSnapshot).catch(() => null);
             }
           })
           .catch(() => {
@@ -133,8 +161,14 @@ export function WalkForwardLabView({
         saveTimerRef.current = null;
         const draft = latestDraftRef.current;
         saveLocalEngineConfig(draft, new Date().toISOString(), true);
-        onConfigDraftSavedRef.current(draft);
-        void saveEngineConfig(draft).catch(() => null);
+        void saveEngineConfig(draft)
+          .then((res) => {
+            saveLocalEngineConfig(res.config, res.configSavedAt ?? new Date().toISOString(), true);
+            onConfigDraftSavedRef.current(res.config, res.summary);
+          })
+          .catch(() => {
+            onConfigDraftSavedRef.current(draft);
+          });
       }
     };
   }, []);
@@ -173,15 +207,23 @@ export function WalkForwardLabView({
         saveLocalEngineConfig(next.config, ts, true);
         setConfig({ ...next.config });
         latestDraftRef.current = { ...next.config };
+        if ((next.config.autoLossLimitPct ?? 0) <= 0) {
+          setSimLossLocked(false);
+        }
         setSavedAt(ts);
         onSummaryUpdated(next, 'Réglages du moteur Walk-Forward sauvegardés et appliqués.');
+        void fetchSimulationBets(false).then(applySimSnapshot).catch(() => null);
       } else {
         const res = await saveEngineConfig(config);
         const ts = res.configSavedAt ?? localTs;
         saveLocalEngineConfig(res.config, ts, true);
+        if ((res.config.autoLossLimitPct ?? 0) <= 0) {
+          setSimLossLocked(false);
+        }
         setSavedAt(ts);
         onConfigDraftSaved(res.config, res.summary);
         onNotify?.('Réglages du moteur Walk-Forward sauvegardés et appliqués aux courses du jour.');
+        void fetchSimulationBets(false).then(applySimSnapshot).catch(() => null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Échec de la sauvegarde des réglages');
@@ -205,12 +247,16 @@ export function WalkForwardLabView({
       saveLocalEngineConfig(next.config, ts, true);
       setConfig({ ...next.config });
       latestDraftRef.current = { ...next.config };
+      if ((next.config.autoLossLimitPct ?? 0) <= 0) {
+        setSimLossLocked(false);
+      }
       setSavedAt(ts);
       setNote('');
       onSummaryUpdated(
         next,
         `Walk-Forward recalculé et enregistré (${fmtInt(next.datasetStats.totalRunners)} partants · ${fmtInt(next.datasetStats.finishedRaces)} courses intégrées) · ROI ${fmtPct(next.headline.v2CalRoiPct, true)}`,
       );
+      void fetchSimulationBets(false).then(applySimSnapshot).catch(() => null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Échec du recalcul Walk-Forward');
     } finally {
@@ -233,12 +279,29 @@ export function WalkForwardLabView({
       saveLocalEngineConfig(next.config, ts, false);
       setConfig({ ...next.config });
       latestDraftRef.current = { ...next.config };
+      setSimLossLocked(false);
       setSavedAt(ts);
       onSummaryUpdated(next, 'Paramètres optimaux Walk-Forward V2 restaurés.');
+      void fetchSimulationBets(false).then(applySimSnapshot).catch(() => null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Échec de la réinitialisation');
     } finally {
       setRunning(false);
+    }
+  };
+
+  const handleResetLossLimitFromLab = async () => {
+    setResettingLossLimit(true);
+    try {
+      const updated = await resetSimulationLossLimit();
+      applySimSnapshot(updated);
+      onNotify?.(
+        `Seuil de perte réinitialisé sur le portefeuille actuel (${updated.wallet.currentBankroll.toFixed(2)} €).`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de réinitialiser le seuil de perte.');
+    } finally {
+      setResettingLossLimit(false);
     }
   };
 
@@ -401,6 +464,34 @@ export function WalkForwardLabView({
                 onChange={(e) => updateConfig((p) => ({ ...p, learningRate: Number(e.target.value) }))}
                 className="w-full accent-teal-700"
               />
+            </div>
+
+            <div className="p-3 rounded-md border border-teal-200 dark:border-teal-800/70 bg-teal-50/70 dark:bg-teal-950/30 text-xs space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-teal-900 dark:text-teal-200">
+                  Réglage optimal recommandé : L2 = 0.0200 · η = 0.016
+                </span>
+                <button
+                  type="button"
+                  disabled={running || saving}
+                  onClick={() =>
+                    updateConfig((p) => ({
+                      ...p,
+                      l2Lambda: 0.02,
+                      learningRate: 0.016,
+                      calibrationMode: 'PLATT_ISOTONIC',
+                    }))
+                  }
+                  className="px-2.5 py-1 text-[11px] font-medium rounded bg-teal-700 hover:bg-teal-800 text-white disabled:opacity-50 cursor-pointer"
+                >
+                  Appliquer optimal
+                </button>
+              </div>
+              <p className="text-[11px] leading-relaxed text-teal-800/90 dark:text-teal-300/90">
+                Une L2 renforcée (0.015–0.025) filtre le bruit quotidien et évite de sur-surpondérer des cotes instables,
+                tandis qu’un taux η modéré (0.014–0.018) permet au modèle d’apprendre vite des erreurs récentes sans
+                osciller.
+              </p>
             </div>
 
             <div>
@@ -621,16 +712,32 @@ export function WalkForwardLabView({
                 </label>
                 <input
                   type="number"
-                  min={100}
+                  min={50}
                   max={50000}
-                  step={100}
+                  step={50}
                   value={config.bankroll}
                   onChange={(e) => {
                     const v = Number(e.target.value);
-                    if (Number.isFinite(v)) updateConfig((p) => ({ ...p, bankroll: Math.max(100, Math.min(50000, v)) }));
+                    if (Number.isFinite(v)) updateConfig((p) => ({ ...p, bankroll: Math.max(50, Math.min(50000, v)) }));
                   }}
                   className="w-full px-3 py-1.5 text-sm font-mono-num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
                 />
+                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                  {([100, 200, 500, 1000] as const).map((bk) => (
+                    <button
+                      key={bk}
+                      type="button"
+                      onClick={() => updateConfig((p) => ({ ...p, bankroll: bk }))}
+                      className={`px-2 py-0.5 text-[11px] font-mono-num rounded border cursor-pointer transition-colors ${
+                        Math.abs(config.bankroll - bk) < 1
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {bk} €
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div>
@@ -649,6 +756,63 @@ export function WalkForwardLabView({
                   }}
                   className="w-full px-3 py-1.5 text-sm font-mono-num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
                 />
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                  Ajustement global des mises souhaitées
+                </span>
+                <span className="font-mono-num font-semibold text-teal-800 dark:text-teal-300">
+                  {Math.round(config.stakeScalePct ?? 100)} % ·{' '}
+                  {(config.stakeScalePct ?? 100) <= 0
+                    ? '0 € (Aucun ticket)'
+                    : `${((config.bankroll * (config.maxStakePct ?? 0.03) * (config.stakeScalePct ?? 100)) / 100).toFixed(1)} € max/ticket`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={Math.max(0, Math.min(100, Math.round(config.stakeScalePct ?? 100)))}
+                onChange={(e) =>
+                  updateConfig((p) => ({
+                    ...p,
+                    stakeScalePct: Math.max(0, Math.min(100, Math.round(Number(e.target.value)))),
+                  }))
+                }
+                className="w-full accent-teal-700 cursor-pointer"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Modifie proportionnellement les mises recommandées (Kelly &amp; Scénarios Multi-Paris) de 0 % à 100 %.
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {(
+                    [
+                      [0, '0% (Off)'],
+                      [25, '25%'],
+                      [50, '50%'],
+                      [75, '75%'],
+                      [100, '100%'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => updateConfig((p) => ({ ...p, stakeScalePct: val }))}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded border cursor-pointer transition-colors whitespace-nowrap ${
+                        Math.round(config.stakeScalePct ?? 100) === val
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </div>
@@ -689,13 +853,23 @@ export function WalkForwardLabView({
               Limites de mise
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Garde-fous stricts appliqués aux validations automatiques (&lt; 1 min du départ) sur le portefeuille de simulation (actuellement {fmtEur(simWalletBankroll)}).
+              Garde-fous stricts appliqués aux validations automatiques (selon le délai « Dernier pari avant départ » du simulateur) sur le portefeuille de simulation (actuellement {fmtEur(simWalletBankroll)}).
             </p>
           </div>
-          {simLossLocked && (
-            <span className="text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap">
-              Seuil de perte atteint · Mises auto bloquées (reset dans Simulateur)
-            </span>
+          {(config.autoLossLimitPct ?? 0) > 0 && simLossLocked && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-rose-700 dark:text-rose-400 whitespace-nowrap">
+                Seuil atteint ({fmtEur(simLossCurrent)} perdu · mises auto bloquées)
+              </span>
+              <button
+                type="button"
+                disabled={resettingLossLimit}
+                onClick={() => void handleResetLossLimitFromLab()}
+                className="px-2.5 py-1 text-[11px] font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-60 rounded border border-rose-700 cursor-pointer whitespace-nowrap"
+              >
+                {resettingLossLimit ? 'Reset...' : 'Reset seuil perte'}
+              </button>
+            </div>
           )}
         </div>
 
@@ -766,7 +940,7 @@ export function WalkForwardLabView({
               <span className="font-mono-num font-bold text-slate-900 dark:text-slate-100">
                 {(config.autoLossLimitPct ?? 0) <= 0
                   ? 'Désactivée (0 %)'
-                  : `${Math.round((config.autoLossLimitPct ?? 0) * 100)} % (-${fmtEur(simWalletBankroll * (config.autoLossLimitPct ?? 0))})`}
+                  : `${Math.round((config.autoLossLimitPct ?? 0) * 100)} % (-${fmtEur(simLossBaseline * (config.autoLossLimitPct ?? 0))})`}
               </span>
             </div>
             <input
@@ -783,9 +957,30 @@ export function WalkForwardLabView({
               }
               className="w-full accent-teal-700 cursor-pointer"
             />
+            {(config.autoLossLimitPct ?? 0) > 0 && (
+              <div className="text-[11px] font-mono-num text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Base : {fmtEur(simLossBaseline)} · Plancher blocage :{' '}
+                  {fmtEur(
+                    simLossTriggerFloor ??
+                      Math.max(0, simLossBaseline - simLossBaseline * (config.autoLossLimitPct ?? 0)),
+                  )}
+                </span>
+                <span
+                  className={
+                    simLossLocked
+                      ? 'font-semibold text-rose-700 dark:text-rose-400'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }
+                >
+                  Perte actuelle : {fmtEur(simLossCurrent)}
+                  {simLossLocked ? ' (bloqué)' : ''}
+                </span>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                Si les pertes réelles atteignent ce % du portefeuille actuel, toute mise auto est bloquée jusqu’au clic sur « Reset seuil perte ».
+                Si les pertes réelles atteignent ce % du portefeuille de référence, toute mise auto est bloquée jusqu’au clic sur « Reset seuil perte ».
               </span>
               <div className="flex items-center gap-1.5 shrink-0">
                 {(
@@ -919,23 +1114,6 @@ export function WalkForwardLabView({
                 type="checkbox"
                 checked={config.preferFlexi !== false}
                 onChange={(e) => updateConfig((p) => ({ ...p, preferFlexi: e.target.checked }))}
-                className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-              />
-            </label>
-
-            <label className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 cursor-pointer">
-              <div>
-                <span className="block text-xs font-medium text-slate-800 dark:text-slate-200">
-                  Validation automatique des paris recommandés à &lt; 1 min du départ
-                </span>
-                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
-                  Place automatiquement côté serveur les tickets recommandés entre 60 s et 2 s avant le départ
-                </span>
-              </div>
-              <input
-                type="checkbox"
-                checked={config.autoValidatePreStart !== false}
-                onChange={(e) => updateConfig((p) => ({ ...p, autoValidatePreStart: e.target.checked }))}
                 className="w-4 h-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
               />
             </label>

@@ -24,6 +24,8 @@ export const FEATURE_NAMES = [
   'trainerIntent',
   'recentYearShare',
   'fieldFormRankDiff',
+  'horseResidualEdge',
+  'consistencyScore',
 ] as const;
 
 export const NUM_FEATURES = FEATURE_NAMES.length;
@@ -31,6 +33,7 @@ export const NUM_FEATURES = FEATURE_NAMES.length;
 export interface FeatureState {
   // Strictly chronological trackers updated ONLY after Day J completes (zero look-ahead)
   horseLastEquip: Map<string, { shoeing: string; blinkers: string; lastDate: string }>;
+  horseErrorMemory: Map<string, { winEma: number; placeEma: number; starts: number }>;
   jthStats: Map<string, { starts: number; wins: number; places: number }>;
   jhStats: Map<string, { starts: number; wins: number; places: number }>;
   thStats: Map<string, { starts: number; wins: number; places: number }>;
@@ -40,6 +43,7 @@ export interface FeatureState {
 export function createFeatureState(): FeatureState {
   return {
     horseLastEquip: new Map(),
+    horseErrorMemory: new Map(),
     jthStats: new Map(),
     jhStats: new Map(),
     thStats: new Map(),
@@ -57,14 +61,19 @@ function clamp(v: number, lo: number, hi: number): number {
  * - recent-3 mean score
  * - disqualification (DAI) risk
  */
-function parseMusique(musique: string): { formScore: number; recent3: number; daiRisk: number } {
+function parseMusique(musique: string): {
+  formScore: number;
+  recent3: number;
+  daiRisk: number;
+  consistencyScore: number;
+} {
   if (!musique || musique.trim().length === 0) {
-    return { formScore: 0.25, recent3: 0.25, daiRisk: 0.08 };
+    return { formScore: 0.25, recent3: 0.25, daiRisk: 0.08, consistencyScore: 0 };
   }
   const cleaned = musique.replace(/\(\d+\)/g, '');
   const tokens = cleaned.match(/([0-9]|[DATR])[a-zA-Z]?/g);
   if (!tokens || tokens.length === 0) {
-    return { formScore: 0.25, recent3: 0.25, daiRisk: 0.08 };
+    return { formScore: 0.25, recent3: 0.25, daiRisk: 0.08, consistencyScore: 0 };
   }
 
   const maxTokens = Math.min(tokens.length, 8);
@@ -73,6 +82,10 @@ function parseMusique(musique: string): { formScore: number; recent3: number; da
   let recent3Sum = 0;
   let recent3Count = 0;
   let daiCount = 0;
+  let top3Recent5 = 0;
+  let blankRecent5 = 0;
+  const recent5Count = Math.min(tokens.length, 5);
+  let lastRunAdj = 0;
 
   for (let i = 0; i < maxTokens; i++) {
     const ch = tokens[i][0].toUpperCase();
@@ -91,6 +104,18 @@ function parseMusique(musique: string): { formScore: number; recent3: number; da
       daiCount++;
     }
 
+    if (i < recent5Count) {
+      if (ch === '1' || ch === '2' || ch === '3') top3Recent5++;
+      else if (ch === '6' || ch === '7' || ch === '8' || ch === '9' || ch === '0' || ch === 'D' || ch === 'A' || ch === 'T' || ch === 'R') {
+        blankRecent5++;
+      }
+    }
+    if (i === 0) {
+      if (ch === '1' || ch === '2' || ch === '3') lastRunAdj = 0.20;
+      else if (ch === 'D' || ch === 'A' || ch === 'T' || ch === 'R' || ch === '0') lastRunAdj = -0.22;
+      else if (ch === '7' || ch === '8' || ch === '9') lastRunAdj = -0.12;
+    }
+
     weightedSum += score * decay;
     weightTotal += decay;
     if (i < 3) {
@@ -99,10 +124,14 @@ function parseMusique(musique: string): { formScore: number; recent3: number; da
     }
   }
 
+  const rawConsistency =
+    recent5Count > 0 ? (top3Recent5 - 0.65 * blankRecent5) / recent5Count + lastRunAdj : 0;
+
   return {
     formScore: weightTotal > 0 ? weightedSum / weightTotal : 0.25,
     recent3: recent3Count > 0 ? recent3Sum / recent3Count : 0.25,
     daiRisk: maxTokens > 0 ? daiCount / maxTokens : 0,
+    consistencyScore: clamp(rawConsistency, -1.0, 1.0),
   };
 }
 
@@ -115,17 +144,16 @@ function shoeingLevel(shoeing: string): number {
 function computeSpeedProxy(runner: RawRunner, race: RawRace, formScore: number): number {
   const starts = Math.max(runner.racesCount, 1);
   const earningsPerStart = Math.log1p(Math.max(0, runner.earnings) / starts);
-  const allocNorm = Math.log1p(Math.max(5000, race.allocation)) * 0.12;
   const placeEff = (runner.placesCount + 1.5) / (starts + 6);
   const winEff = (runner.winsCount + 0.5) / (starts + 6);
   if (race.discipline === 'PLAT') {
-    return 0.14 * earningsPerStart - allocNorm * 0.65 + 1.85 * placeEff + 1.85 * winEff + 1.65 * formScore;
+    return 0.16 * earningsPerStart + 1.85 * placeEff + 1.95 * winEff + 1.75 * formScore;
   }
   const reculPenalty =
     race.discipline === 'ATTELE' || race.discipline === 'MONTE'
       ? (Math.max(0, runner.handicapDistance - race.distance) / 25) * 0.34
       : 0;
-  return 0.42 * earningsPerStart - allocNorm + 2.1 * placeEff + 1.4 * winEff + 1.1 * formScore - reculPenalty;
+  return 0.34 * earningsPerStart + 2.1 * placeEff + 1.5 * winEff + 1.3 * formScore - reculPenalty;
 }
 
 function distanceBucket(distance: number): number {
@@ -325,20 +353,28 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
     const fieldFormRankDiff = clamp(
       0.45 * chronoRedKmZ +
         0.55 * clamp((musiqueParsed[i].formScore - raceFormMean) * 3.0, -2.0, 2.0) -
-        0.5 * clamp(logMarketImplied + 2.2, -2.5, 2.5),
-      -2.5,
-      2.5,
+        0.35 * clamp(logMarketImplied + 2.0, -2.2, 2.2),
+      -2.2,
+      2.2,
     );
+
+    // Strictly chronological horse residual error memory (learned from prior prediction surprises)
+    const hMem = state.horseErrorMemory.get(r.horseName);
+    const horseResidualEdge = hMem
+      ? clamp((hMem.starts / (hMem.starts + 3.0)) * (1.8 * hMem.placeEma + 2.2 * hMem.winEma), -1.2, 1.2)
+      : 0;
+    const consistencyScore = musiqueParsed[i].consistencyScore;
 
     // Composite 0-100 multi-signal consensus quality score (strictly pre-start)
     let rawConsensus = 50;
-    rawConsensus += clamp(musiqueParsed[i].formScore - raceFormMean, -0.4, 0.4) * 25;
-    rawConsensus += clamp(chronoRedKmZ, -1.5, 1.5) * 7;
-    rawConsensus += clamp(lateSteam + finalSteam + driftTotal * 0.35, -0.6, 0.6) * 14;
-    rawConsensus -= musiqueParsed[i].daiRisk * (race.discipline === 'ATTELE' || race.discipline === 'MONTE' ? 36 : 14);
+    rawConsensus += clamp(musiqueParsed[i].formScore - raceFormMean, -0.4, 0.4) * 24;
+    rawConsensus += consistencyScore * 8;
+    rawConsensus += clamp(chronoRedKmZ, -1.5, 1.5) * 6;
+    rawConsensus += clamp(lateSteam + finalSteam + driftTotal * 0.35, -0.6, 0.6) * 12;
+    rawConsensus -= musiqueParsed[i].daiRisk * (race.discipline === 'ATTELE' || race.discipline === 'MONTE' ? 38 : 16);
     rawConsensus += clamp((jthWinRate - 0.10) * 60, -8, 12);
     rawConsensus += shoeingChange * 5 + blinkersChange * 4;
-    rawConsensus += internetDivergence * 10 + trainerIntent * 9 + recentYearShare * 4;
+    rawConsensus += internetDivergence * 10 + trainerIntent * 9 + recentYearShare * 4 + horseResidualEdge * 7;
     const signalConsensus = Math.round(clamp(rawConsensus, 5, 99));
 
     const vec = [
@@ -364,6 +400,8 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
       trainerIntent,
       recentYearShare,
       fieldFormRankDiff,
+      horseResidualEdge,
+      consistencyScore,
     ];
 
     featureVectors.push(vec);
@@ -388,6 +426,8 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
       driverChange: r.driverChange,
       supplemented: r.supplemented,
       signalConsensus,
+      consistencyScore: Number(consistencyScore.toFixed(3)),
+      horseResidualEdge: Number(horseResidualEdge.toFixed(3)),
     });
   }
 
@@ -398,6 +438,8 @@ export function updateFeatureStateAfterRace(
   race: RawRace,
   speedProxies: number[],
   state: FeatureState,
+  calWinProbs?: number[],
+  calPlaceProbs?: number[],
 ): void {
   const trackKey = `${race.hippodrome}|${race.discipline}|${distanceBucket(race.distance)}`;
   let td = state.trackDistStats.get(trackKey);
@@ -424,6 +466,25 @@ export function updateFeatureStateAfterRace(
     if (race.isFinished) {
       const won = r.finishPosition === 1 ? 1 : 0;
       const placed = r.finishPosition !== null && r.finishPosition <= placeCutoff ? 1 : 0;
+
+      if (calWinProbs && calPlaceProbs) {
+        const pW = calWinProbs[i] ?? 0;
+        const pP = calPlaceProbs[i] ?? 0;
+        const errW = won - pW;
+        const errP = placed - pP;
+        const cur = state.horseErrorMemory.get(r.horseName);
+        if (!cur) {
+          state.horseErrorMemory.set(r.horseName, {
+            winEma: errW * 0.5,
+            placeEma: errP * 0.5,
+            starts: 1,
+          });
+        } else {
+          cur.winEma = 0.72 * cur.winEma + 0.28 * errW;
+          cur.placeEma = 0.72 * cur.placeEma + 0.28 * errP;
+          cur.starts += 1;
+        }
+      }
 
       const jthKey = `${r.jockeyDriver}|${r.trainer}|${race.hippodrome}`;
       const jhKey = `${r.jockeyDriver}|${race.hippodrome}`;

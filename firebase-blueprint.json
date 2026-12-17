@@ -69,9 +69,9 @@
           "type": "array",
           "description": "Liste des formats de paris PMU activés (max 14)."
         },
-        "pmuPool": {
-          "type": "string",
-          "enum": ["OFFLINE", "INTERNET"]
+        "stakeScalePct": {
+          "type": "number",
+          "description": "Ajustement global des mises recommandées (0 à 100 %)."
         },
         "recommendationOpenness": { "type": "number" },
         "minBetWinProb": { "type": "number" },
@@ -213,6 +213,18 @@
         "betCreatedAt": {
           "type": "string",
           "maxLength": 40
+        },
+        "notifiedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "outcomeReason": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "outcomeLesson": {
+          "type": "string",
+          "maxLength": 600
         },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

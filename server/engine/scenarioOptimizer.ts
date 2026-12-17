@@ -631,13 +631,50 @@ export function buildRaceScenarioBundle(
   const maxDutch = config.dutchingMaxRunners ?? 3;
   const maxAssoc = config.champReduitMaxAssoc ?? 3;
   const preferFlexi = config.preferFlexi ?? true;
-  const baseUnitBudget = Math.max(
-    8,
+  const userStakeScale =
+    Math.max(0, Math.min(100, typeof config.stakeScalePct === 'number' && Number.isFinite(config.stakeScalePct) ? config.stakeScalePct : 100)) / 100;
+
+  if (userStakeScale <= 0) {
+    return {
+      race,
+      readabilityScore,
+      readabilityLabel,
+      raceProfile,
+      bases: basesList.map((r) => ({
+        numPmu: r.numPmu,
+        horseName: r.horseName,
+        role: roleOf(r),
+        winProb: r.winProb,
+        placeProb: r.placeProb,
+        currentOdds: r.currentOdds,
+        estPlaceOdds: r.estPlaceOdds,
+        daiRisk: r.signals.daiRisk,
+        fairWinOdds: Number((1 / Math.max(0.008, r.winProb)).toFixed(2)),
+      })),
+      outsiders: outsidersList.map((r) => ({
+        numPmu: r.numPmu,
+        horseName: r.horseName,
+        role: roleOf(r),
+        winProb: r.winProb,
+        placeProb: r.placeProb,
+        currentOdds: r.currentOdds,
+        fairWinOdds: Number((1 / Math.max(0.008, r.winProb)).toFixed(2)),
+        winEv: r.winEv,
+      })),
+      scenarios: [],
+    };
+  }
+
+  const refBankroll = config.bankroll || 200;
+  const smallBkBoost = refBankroll <= 350 ? 1.5 : 1;
+  const nominalUnitBudget = Math.max(
+    6,
     Math.min(
-      config.bankroll * (config.maxStakePct || 0.03) * 1.4,
-      riskProfile === 'CONSERVATIVE' ? 18 : riskProfile === 'AGGRESSIVE' ? 36 : 26,
+      refBankroll * (config.maxStakePct || 0.03) * 1.4 * smallBkBoost,
+      riskProfile === 'CONSERVATIVE' ? 14 : riskProfile === 'AGGRESSIVE' ? 28 : 20,
     ),
   );
+  const baseUnitBudget = Number(Math.max(2, nominalUnitBudget * userStakeScale).toFixed(2));
 
   const scenarios: MultiBetScenario[] = [];
 
@@ -757,7 +794,7 @@ export function buildRaceScenarioBundle(
         race,
         'SIMPLE_PLACE',
         [simpleAnchor.numPmu],
-        Math.max(4, baseUnitBudget * 0.42),
+        Math.max(2, baseUnitBudget * 0.42),
         'Pilier Placé',
         preferFlexi,
       );
@@ -795,7 +832,7 @@ export function buildRaceScenarioBundle(
           race,
           'COUPLE_ORDRE',
           [base1.numPmu, base2.numPmu],
-          4,
+          Math.max(2, Math.round(4 * userStakeScale)),
           'Couplé Ordre',
           preferFlexi,
         );
@@ -923,7 +960,7 @@ export function buildRaceScenarioBundle(
         race,
         'SIMPLE_PLACE',
         [safetyAnchor.numPmu],
-        Math.max(4, Math.min(10, champLegs[0].stake * 0.5)),
+        Math.max(2, Math.min(10, champLegs[0].stake * 0.5)),
         'Amortisseur Base',
         preferFlexi,
       );
@@ -986,7 +1023,7 @@ export function buildRaceScenarioBundle(
           race,
           'SIMPLE_PLACE',
           [base.numPmu],
-          Math.max(6, baseUnitBudget * 0.45),
+          Math.max(2, baseUnitBudget * 0.45),
           'Ancre Base',
           preferFlexi,
         );
@@ -1133,13 +1170,15 @@ export function buildDailyProPlan(
   bundles: RaceMultiScenarioBundle[],
   config: EngineConfig,
 ): DailyProPlan {
-  const bankroll = config.bankroll || 1000;
+  const bankroll = config.bankroll || 200;
+  const userStakeScale =
+    Math.max(0, Math.min(100, typeof config.stakeScalePct === 'number' && Number.isFinite(config.stakeScalePct) ? config.stakeScalePct : 100)) / 100;
   const dailyBudgetPct = config.dailyBudgetPct ?? 0.15;
   const dailyStopLossPct = config.dailyStopLossPct ?? 0.08;
   const minHitProb = config.minScenarioHitProb ?? 0.40;
   const riskProfile: MultiBetRiskProfile = config.multiBetMode ?? 'BALANCED';
 
-  const dailyBudgetLimit = Number((bankroll * dailyBudgetPct).toFixed(2));
+  const dailyBudgetLimit = Number((bankroll * dailyBudgetPct * userStakeScale).toFixed(2));
   const dailyStopLossEur = Number((bankroll * dailyStopLossPct).toFixed(2));
 
   // Prefer open races first when available, otherwise evaluate all races of the active date
@@ -1245,7 +1284,7 @@ export function buildDailyProPlan(
     .sort((a, b) => b.base.placeProb - a.base.placeProb)
     .slice(0, 3);
 
-  if (topAnchorRaces.length >= 2) {
+  if (topAnchorRaces.length >= 2 && userStakeScale > 0) {
     const legs = topAnchorRaces.map((x) => ({
       raceId: x.race.raceId,
       raceKey: x.race.raceKey,
@@ -1262,7 +1301,9 @@ export function buildDailyProPlan(
     const combinedMultiplier = Number(
       legs.reduce((m, l) => m * l.estPlaceOdds, 1).toFixed(2),
     );
-    const suggestedStake = Math.max(4, Math.min(15, Math.round((bankroll * 0.01) / 2) * 2));
+    const suggestedStake = Number(
+      Math.max(2, Math.min(15, Math.round(bankroll * 0.015 * userStakeScale * 2) / 2)).toFixed(2),
+    );
     reportChain = {
       label: `Report Placé Sécurisé (${legs.length} Bases du Jour)`,
       legs,

@@ -17,6 +17,7 @@ export const MAX_SELECTION_LEN = 8;
 export const MAX_SELECTION_LABEL_LEN = 120;
 export const MAX_WIN_RANK_LEN = 32;
 export const MAX_ENABLED_FORMATS_LEN = 14;
+export const MAX_OUTCOME_TEXT_LEN = 600;
 
 export const ALLOWED_BET_FORMATS: ReadonlySet<BetFormat> = new Set<BetFormat>([
   'SIMPLE_GAGNANT',
@@ -86,8 +87,8 @@ export interface SanitizedEngineSettingsPayload {
   minEvExotic: number;
   maxStakePct: number;
   bankroll: number;
+  stakeScalePct?: number;
   enabledFormats: BetFormat[];
-  pmuPool?: 'OFFLINE' | 'INTERNET';
   recommendationOpenness?: number;
   minBetWinProb?: number;
   multiBetMode?: 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE';
@@ -132,14 +133,14 @@ export function sanitizeEngineSettingsForFirestore(
     minEvPlace: clampNum(cfg.minEvPlace, -0.5, 2, 0.015),
     minEvExotic: clampNum(cfg.minEvExotic, -0.5, 2, 0.04),
     maxStakePct: clampNum(cfg.maxStakePct, 0.001, 0.5, 0.05),
-    bankroll: clampNum(cfg.bankroll, 10, 10000000, 1000),
+    bankroll: clampNum(cfg.bankroll, 50, 10000000, 200),
     enabledFormats,
     configSavedAt: safeStr(configSavedAt, MAX_TIMESTAMP_STR_LEN, new Date().toISOString()),
     userCustomized: Boolean(userCustomized),
   };
 
-  if (cfg.pmuPool === 'OFFLINE' || cfg.pmuPool === 'INTERNET') {
-    out.pmuPool = cfg.pmuPool;
+  if (typeof cfg.stakeScalePct === 'number' && Number.isFinite(cfg.stakeScalePct)) {
+    out.stakeScalePct = Math.round(clampNum(cfg.stakeScalePct, 0, 100, 100));
   }
   if (typeof cfg.recommendationOpenness === 'number' && Number.isFinite(cfg.recommendationOpenness)) {
     out.recommendationOpenness = clampNum(cfg.recommendationOpenness, 0, 100, 50);
@@ -216,6 +217,9 @@ export interface SanitizedSimulationBetPayload {
   netProfit: number;
   frozenAt: string;
   betCreatedAt: string;
+  notifiedAt?: string;
+  outcomeReason?: string;
+  outcomeLesson?: string;
 }
 
 export function sanitizeSimulationBetForFirestore(
@@ -268,6 +272,15 @@ export function sanitizeSimulationBetForFirestore(
   if (bet.winRank !== undefined) {
     out.winRank = bet.winRank ? safeStr(bet.winRank, MAX_WIN_RANK_LEN) : null;
   }
+  if (typeof bet.notifiedAt === 'string' && bet.notifiedAt.trim().length > 0) {
+    out.notifiedAt = safeStr(bet.notifiedAt, MAX_TIMESTAMP_STR_LEN);
+  }
+  if (typeof bet.outcomeReason === 'string' && bet.outcomeReason.trim().length > 0) {
+    out.outcomeReason = safeStr(bet.outcomeReason, MAX_OUTCOME_TEXT_LEN);
+  }
+  if (typeof bet.outcomeLesson === 'string' && bet.outcomeLesson.trim().length > 0) {
+    out.outcomeLesson = safeStr(bet.outcomeLesson, MAX_OUTCOME_TEXT_LEN);
+  }
 
   return out;
 }
@@ -285,7 +298,7 @@ export function validateSimulationBetPayload(
   ];
   const allowedKeys = new Set([
     ...requiredKeys,
-    'raceStartTime', 'isRecommended', 'autoPlaced', 'winRank',
+    'raceStartTime', 'isRecommended', 'autoPlaced', 'winRank', 'notifiedAt', 'outcomeReason', 'outcomeLesson',
   ]);
   const keys = Object.keys(data);
   for (const req of requiredKeys) {

@@ -58,6 +58,8 @@ export const FEATURE_LABELS_FR: Record<string, string> = {
   trainerIntent: 'Intention Entraîneur (Avis / Suppl. / Ch. driver)',
   recentYearShare: 'Dynamique gains année en cours',
   fieldFormRankDiff: 'Surclassement Forme+Chrono vs Cotes',
+  horseResidualEdge: 'Mémoire erreur cheval (Sur/Sous-perf.)',
+  consistencyScore: 'Régularité podiums vs échecs récents',
 };
 
 export const DISCIPLINE_LABELS: Record<string, string> = {
@@ -141,7 +143,7 @@ export type SimulationMutationEvent =
   | { type: 'SYNC_BETS'; bets: SimulationBet[]; lastResetAt?: string | null }
   | { type: 'UPSERT_BETS'; bets: SimulationBet[] }
   | { type: 'DELETE_BET'; betId: string }
-  | { type: 'CLEAR_PENDING' }
+  | { type: 'CLEAR_PENDING'; deletedIds?: string[] }
   | { type: 'RESET_PORTFOLIO'; resetAt: string };
 
 const simulationListeners = new Set<(ev: SimulationMutationEvent) => void | Promise<void>>();
@@ -297,7 +299,16 @@ export async function updateAuthAccounts(
   return data;
 }
 
-export async function fetchHealth(): Promise<{ ready: boolean; booting: boolean; error: string | null }> {
+export async function fetchHealth(): Promise<{
+  ready: boolean;
+  booting: boolean;
+  error: string | null;
+  configSavedAt?: string | null;
+  configUserCustomized?: boolean;
+  autoValidatePreStart?: boolean;
+  autoValidateLeadSeconds?: number;
+  betsCount?: number;
+}> {
   return handleJson(await fetch('/api/health'));
 }
 
@@ -394,6 +405,7 @@ export async function resetEngine(): Promise<TrackRecordSummary> {
 
 export interface SimulationBetsResponse {
   bets: SimulationBet[];
+  deletedBetIds?: string[];
   lastResetAt?: string | null;
   wallet: SimulationWallet;
   equityCurve: SimulationEquityPoint[];
@@ -425,12 +437,21 @@ export interface SimulationBetsResponse {
     lossLimitResetAt?: string | null;
     notifyNtfyEnabled?: boolean;
     notifyNtfyTopic?: string;
+    webPushSubscriptionCount?: number;
+    telegramEnabled?: boolean;
+    telegramConfigured?: boolean;
+    telegramHasToken?: boolean;
+    telegramBotTokenMasked?: string;
+    telegramChatId?: string;
     lastNotifiedAt?: string | null;
   };
 }
 
 export async function fetchSimulationBets(emitSync = true): Promise<SimulationBetsResponse> {
   const data = await handleJson<SimulationBetsResponse>(await apiFetch('/api/simulation/bets'));
+  if (Array.isArray(data.deletedBetIds) && data.deletedBetIds.length > 0) {
+    recordLocalDeletedBetIds(data.deletedBetIds);
+  }
   if (data.lastResetAt) {
     saveLocalSimResetAt(data.lastResetAt);
   }
@@ -444,16 +465,22 @@ export async function restoreSimulationBets(
   bets: SimulationBet[],
   lastResetAt?: string | null,
 ): Promise<SimulationBetsResponse & { restored: boolean }> {
-  return handleJson(
+  const deleted = loadLocalDeletedBetIds();
+  const filtered = bets.filter((b) => b && typeof b.id === 'string' && !deleted.has(b.id));
+  const res = await handleJson<SimulationBetsResponse & { restored: boolean }>(
     await apiFetch('/api/simulation/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        bets,
+        bets: filtered,
         ...(lastResetAt ? { lastResetAt } : {}),
       }),
     }),
   );
+  if (Array.isArray(res.deletedBetIds) && res.deletedBetIds.length > 0) {
+    recordLocalDeletedBetIds(res.deletedBetIds);
+  }
+  return res;
 }
 
 export async function placeSimulationBet(payload: {
@@ -556,21 +583,131 @@ export async function sendTestPhoneNotification(
   );
 }
 
-export async function clearPendingSimulationBets(): Promise<{ ok: boolean; deletedCount: number }> {
+export async function fetchWebPushPublicKey(): Promise<{
+  publicKey: string;
+  subscriptionCount: number;
+}> {
+  return handleJson(await apiFetch('/api/push/public-key'));
+}
+
+export async function subscribeWebPush(
+  subscription: PushSubscriptionJSON,
+  deviceLabel?: string,
+): Promise<{ ok: boolean; subscriptionCount: number }> {
+  return handleJson(
+    await apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscription, deviceLabel }),
+    }),
+  );
+}
+
+export async function unsubscribeWebPush(
+  endpoint?: string,
+  all = false,
+): Promise<{ ok: boolean; subscriptionCount: number }> {
+  return handleJson(
+    await apiFetch('/api/push/unsubscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint, all }),
+    }),
+  );
+}
+
+export async function sendTestWebPush(): Promise<{
+  ok: boolean;
+  sentCount: number;
+  subscriptionCount: number;
+}> {
+  return handleJson(
+    await apiFetch('/api/push/test', {
+      method: 'POST',
+    }),
+  );
+}
+
+export async function saveTelegramConfig(payload: {
+  enabled: boolean;
+  botToken?: string;
+  chatId: string;
+}): Promise<{
+  ok: boolean;
+  telegramEnabled: boolean;
+  telegramConfigured: boolean;
+  telegramHasToken: boolean;
+  telegramBotTokenMasked: string;
+  telegramChatId: string;
+}> {
+  return handleJson(
+    await apiFetch('/api/telegram/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  );
+}
+
+export async function detectTelegramChatId(botToken?: string): Promise<{
+  ok: boolean;
+  chatId: string;
+  chatLabel: string;
+  telegramEnabled: boolean;
+  telegramConfigured: boolean;
+  telegramHasToken: boolean;
+  telegramBotTokenMasked: string;
+}> {
+  return handleJson(
+    await apiFetch('/api/telegram/detect-chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(botToken ? { botToken } : {}),
+    }),
+  );
+}
+
+export async function sendTestTelegramNotification(payload?: {
+  botToken?: string;
+  chatId?: string;
+  activateIfValid?: boolean;
+}): Promise<{
+  ok: boolean;
+  message: string;
+  telegramEnabled?: boolean;
+  telegramConfigured?: boolean;
+  telegramHasToken?: boolean;
+  telegramBotTokenMasked?: string;
+  telegramChatId?: string;
+}> {
+  return handleJson(
+    await apiFetch('/api/telegram/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
+    }),
+  );
+}
+
+export async function clearPendingSimulationBets(
+  pendingIds: string[] = [],
+): Promise<{ ok: boolean; deletedCount: number }> {
+  if (pendingIds.length > 0) {
+    recordLocalDeletedBetIds(pendingIds);
+  }
   const res = await handleJson<{ ok: boolean; deletedCount: number }>(
     await apiFetch('/api/simulation/bets/pending', { method: 'DELETE' }),
   );
-  await emitSimulationMutation({ type: 'CLEAR_PENDING' });
+  await emitSimulationMutation({ type: 'CLEAR_PENDING', deletedIds: pendingIds });
   return res;
 }
 
 export async function deleteSimulationBet(id: string): Promise<void> {
+  if (id !== 'all' && id !== 'pending') {
+    recordLocalDeletedBetIds([id]);
+  }
   await handleJson(await apiFetch(`/api/simulation/bets/${id}`, { method: 'DELETE' }));
   await emitSimulationMutation({ type: 'DELETE_BET', betId: id });
-}
-
-export async function fetchSchemaSql(): Promise<{ v1: string; v2: string }> {
-  return handleJson(await apiFetch('/api/schema-sql'));
 }
 
 export async function downloadAuditCsv(): Promise<void> {
@@ -662,6 +799,40 @@ export async function placeScenarioInSimulation(payload: {
 const ENGINE_CONFIG_STORAGE_KEY = 'turfprob_engine_config_v1';
 const SIM_BETS_STORAGE_KEY = 'turfprob_sim_bets_v1';
 const SIM_RESET_AT_STORAGE_KEY = 'turfprob_sim_reset_at_v1';
+const SIM_DELETED_IDS_STORAGE_KEY = 'turfprob_deleted_bet_ids_v1';
+
+export function loadLocalDeletedBetIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(SIM_DELETED_IDS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is string => typeof id === 'string' && id.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+export function recordLocalDeletedBetIds(ids: string[]): void {
+  if (!Array.isArray(ids) || ids.length === 0) return;
+  try {
+    const existing = loadLocalDeletedBetIds();
+    let changed = false;
+    for (const id of ids) {
+      if (typeof id === 'string' && id.length > 0 && !existing.has(id)) {
+        existing.add(id);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    localStorage.setItem(
+      SIM_DELETED_IDS_STORAGE_KEY,
+      JSON.stringify(Array.from(existing).slice(-2000)),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export function saveLocalEngineConfig(
   config: EngineConfig,
@@ -735,10 +906,16 @@ export function loadLocalSimResetAt(): string | null {
 }
 
 function filterPostResetBets(bets: SimulationBet[]): SimulationBet[] {
+  const deleted = loadLocalDeletedBetIds();
   const resetIso = loadLocalSimResetAt();
   const resetMs = resetIso ? Date.parse(resetIso) : 0;
-  if (!Number.isFinite(resetMs) || resetMs <= 0) return bets;
-  return bets.filter((b) => typeof b.createdAt === 'string' && Date.parse(b.createdAt) > resetMs);
+  return bets.filter((b) => {
+    if (!b || typeof b.id !== 'string' || deleted.has(b.id)) return false;
+    if (Number.isFinite(resetMs) && resetMs > 0) {
+      return typeof b.createdAt === 'string' && Date.parse(b.createdAt) > resetMs;
+    }
+    return true;
+  });
 }
 
 export function saveLocalSimulationBets(bets: SimulationBet[], resetAtIso?: string | null): void {

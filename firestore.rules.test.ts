@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  sanitizeEngineSettingsForFirestore,
   sanitizeSimulationBetForFirestore,
   validateSimulationBetPayload,
 } from './src/lib/firestoreValidation.ts';
-import type { SimulationBet } from './src/types/turf.ts';
+import type { EngineConfig, SimulationBet } from './src/types/turf.ts';
 
 const RULES_PATH = path.resolve(process.cwd(), 'firestore.rules');
 const BLUEPRINT_PATH = path.resolve(process.cwd(), 'firebase-blueprint.json');
@@ -36,6 +37,9 @@ function makeValidBetPayload(ownerId = 'user_123', betId = '03622b8722') {
     netProfit: 0,
     frozenAt: '2026-12-14T12:50:00.000Z',
     createdAt: '2026-12-14T12:54:03.000Z',
+    notifiedAt: '2026-12-14T12:54:04.000Z',
+    outcomeReason: 'En attente de règlement officiel.',
+    outcomeLesson: 'Suivi calibration temps réel.',
   };
   return {
     ...sanitizeSimulationBetForFirestore(ownerId, sampleBet),
@@ -59,6 +63,10 @@ test('firestore.rules enforces Eight Pillars security invariants', () => {
   assert.match(rules, /existing\(\)\.status == 'PENDING'/);
   assert.match(rules, /incoming\(\)\.stake == existing\(\)\.stake/);
   assert.match(rules, /incoming\(\)\.selection == existing\(\)\.selection/);
+  assert.match(rules, /'stakeScalePct'/);
+  assert.match(rules, /'outcomeReason'/);
+  assert.match(rules, /'outcomeLesson'/);
+  assert.match(rules, /data\.bankroll >= 50/);
   assert.match(rules, /'oddsAtBet'/);
   assert.match(rules, /'modelProb'/);
   assert.match(rules, /allow list: if isOwner\(userId\) && existing\(\)\.ownerId == request\.auth\.uid;/);
@@ -67,6 +75,36 @@ test('firestore.rules enforces Eight Pillars security invariants', () => {
     const segment = colPath.split('/')[colPath.split('/').length - 2];
     assert.ok(rules.includes(segment), `Rules must define match block for ${colPath}`);
   }
+});
+
+test('EngineSettings sanitization enforces 200€ default and 0-100% stakeScalePct', () => {
+  const baseCfg = {
+    l2Lambda: 12,
+    learningRate: 0.06,
+    calibrationMode: 'PLATT_ISOTONIC',
+    kellyFraction: 0.25,
+    minEvWin: 0.02,
+    minEvPlace: 0.015,
+    minEvExotic: 0.04,
+    maxStakePct: 0.05,
+    bankroll: Number.NaN,
+    stakeScalePct: 140,
+    enabledFormats: ['SIMPLE_GAGNANT', 'SIMPLE_PLACE'],
+    pmuPool: 'INTERNET',
+  } as unknown as EngineConfig;
+
+  const sanitized = sanitizeEngineSettingsForFirestore('user_123', baseCfg, '2026-12-17T00:00:00.000Z', true);
+  assert.equal(sanitized.bankroll, 200);
+  assert.equal(sanitized.stakeScalePct, 100);
+  assert.equal('pmuPool' in sanitized, false);
+
+  const zeroScale = sanitizeEngineSettingsForFirestore(
+    'user_123',
+    { ...baseCfg, bankroll: 200, stakeScalePct: -15 },
+    '2026-12-17T00:00:00.000Z',
+    true,
+  );
+  assert.equal(zeroScale.stakeScalePct, 0);
 });
 
 test('Dirty Dozen payload validation rejects adversarial mutations', () => {

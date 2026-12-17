@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowDown,
   ArrowRight,
@@ -38,27 +38,36 @@ import {
   clearLocalSimulationBets,
   clearPendingSimulationBets,
   deleteSimulationBet,
+  detectTelegramChatId,
   DISCIPLINE_LABELS,
   fetchMultiScenarios,
   fetchRaceDetail,
   fetchRaces,
   fetchSimulationBets,
+  fetchWebPushPublicKey,
   fmtLastSync,
   fmtOdds,
   FORMAT_LABELS,
+  loadLocalDeletedBetIds,
   loadLocalSimResetAt,
   loadLocalSimulationBets,
   placeAllRecommendedBets,
   placeRecommendedBetsForRace,
   placeScenarioInSimulation,
   placeSimulationBet,
+  recordLocalDeletedBetIds,
   resetSimulationLossLimit,
   resetSimulationPortfolio,
   restoreSimulationBets,
   saveEngineConfig,
   saveLocalSimResetAt,
   saveLocalSimulationBets,
+  saveTelegramConfig,
   sendTestPhoneNotification,
+  sendTestTelegramNotification,
+  sendTestWebPush,
+  subscribeWebPush,
+  unsubscribeWebPush,
   type SimulationBetsResponse,
 } from '../lib/api';
 import {
@@ -71,6 +80,7 @@ import {
   getMinAllowedStake,
   getRaceBettingStatus,
   getSimplePlaceCount,
+  getTicketSignature,
   isPmuFormatEligible,
   PMU_RULES,
   validatePmuBet,
@@ -219,12 +229,6 @@ function buildRecommendationReason(ticket: RecommendedTicket, race: RaceDetail):
     : `${core} Top contenders calibrés présentant un sur-rendement sur le pool.`;
 }
 
-function betSignature(format: BetFormat, selection: number[]): string {
-  const ordered = PMU_RULES[format]?.ordered ?? false;
-  const arr = ordered ? [...selection] : [...selection].sort((a, b) => a - b);
-  return `${format}:${arr.join('-')}`;
-}
-
 function compareUpcomingFirst(
   a: { isFinished: boolean; startTime: string; reunionNum: number; courseNum: number; raceId: number },
   b: { isFinished: boolean; startTime: string; reunionNum: number; courseNum: number; raceId: number },
@@ -239,8 +243,21 @@ function compareUpcomingFirst(
 }
 
 function isBetOutsideRecommendation(b: SimulationBet): boolean {
+  if (b.autoPlaced) return false;
   if (typeof b.isRecommended === 'boolean') return !b.isRecommended;
   return b.kellyRecommended <= 0 || b.evExpected <= 0;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
 }
 
 function PortfolioEquityChart({
@@ -410,6 +427,11 @@ export function SimulatorView({
   );
   const [savingLeadSec, setSavingLeadSec] = useState(false);
   const leadSaveTimerRef = useRef<number | null>(null);
+  const [stakeScaleDraft, setStakeScaleDraft] = useState<number>(() =>
+    Math.max(0, Math.min(100, Math.round(engineConfig?.stakeScalePct ?? 100))),
+  );
+  const [savingStakeScale, setSavingStakeScale] = useState(false);
+  const stakeScaleTimerRef = useRef<number | null>(null);
   const [raceScenarios, setRaceScenarios] = useState<MultiBetScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
   const [placingScenarioId, setPlacingScenarioId] = useState<string | null>(null);
@@ -420,6 +442,15 @@ export function SimulatorView({
   const [savingNtfy, setSavingNtfy] = useState(false);
   const [testingNtfy, setTestingNtfy] = useState(false);
   const [copiedNtfyTopic, setCopiedNtfyTopic] = useState(false);
+  const [webPushLocalActive, setWebPushLocalActive] = useState(false);
+  const [subscribingWebPush, setSubscribingWebPush] = useState(false);
+  const [testingWebPush, setTestingWebPush] = useState(false);
+  const [telegramTokenDraft, setTelegramTokenDraft] = useState('');
+  const [telegramChatIdDraft, setTelegramChatIdDraft] = useState('');
+  const [telegramDirty, setTelegramDirty] = useState(false);
+  const [savingTelegram, setSavingTelegram] = useState(false);
+  const [detectingTelegram, setDetectingTelegram] = useState(false);
+  const [testingTelegram, setTestingTelegram] = useState(false);
   const scenariosSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [sortKey, setSortKey] = useState<SortKey>('createdAt');
@@ -541,6 +572,13 @@ export function SimulatorView({
 
         if (seqAtStart === betMutationSeqRef.current) {
           let effectiveSimRes = simRes;
+          if (Array.isArray(effectiveSimRes.deletedBetIds) && effectiveSimRes.deletedBetIds.length > 0) {
+            recordLocalDeletedBetIds(effectiveSimRes.deletedBetIds);
+            for (const dId of effectiveSimRes.deletedBetIds) {
+              deletedBetIdsRef.current.add(dId);
+            }
+          }
+          const persistedDeletedIds = loadLocalDeletedBetIds();
           const serverResetMs = effectiveSimRes.lastResetAt ? Date.parse(effectiveSimRes.lastResetAt) : 0;
           const localResetIso = loadLocalSimResetAt();
           const localResetMs = localResetIso ? Date.parse(localResetIso) : 0;
@@ -553,16 +591,19 @@ export function SimulatorView({
             saveLocalSimResetAt(effectiveResetIso);
           }
 
-          const validServerBets =
-            resetMs > 0
-              ? effectiveSimRes.bets.filter((b) => b.createdAt && Date.parse(b.createdAt) > resetMs)
-              : effectiveSimRes.bets;
+          const validServerBets = effectiveSimRes.bets.filter((b) => {
+            if (deletedBetIdsRef.current.has(b.id) || persistedDeletedIds.has(b.id)) return false;
+            if (resetMs > 0) {
+              return Boolean(b.createdAt && Date.parse(b.createdAt) > resetMs);
+            }
+            return true;
+          });
           const serverHasPreResetBets = validServerBets.length !== effectiveSimRes.bets.length;
           const serverNeedsResetTimestamp =
             resetMs > (Number.isFinite(serverResetMs) ? serverResetMs : 0);
 
           const localBets = loadLocalSimulationBets().filter(
-            (b) => !deletedBetIdsRef.current.has(b.id),
+            (b) => !deletedBetIdsRef.current.has(b.id) && !persistedDeletedIds.has(b.id),
           );
           const eligibleLocal =
             resetMs > 0
@@ -572,26 +613,37 @@ export function SimulatorView({
           const serverSigs = new Set(
             validServerBets.map((b) => {
               const rk = typeof b.raceKey === 'string' ? b.raceKey.trim().toUpperCase() : '';
-              return `${rk || b.raceId}|${betSignature(b.betFormat, b.selection)}`;
+              return `${rk || b.raceId}|${getTicketSignature(b.betFormat, b.selection)}`;
             }),
           );
-          const hasMissingLocal = eligibleLocal.some((b) => {
+          const missingOnServer = eligibleLocal.filter((b) => {
             if (serverIds.has(b.id)) return false;
             const rk = typeof b.raceKey === 'string' ? b.raceKey.trim().toUpperCase() : '';
-            return !serverSigs.has(`${rk || b.raceId}|${betSignature(b.betFormat, b.selection)}`);
+            return !serverSigs.has(`${rk || b.raceId}|${getTicketSignature(b.betFormat, b.selection)}`);
           });
-          if (hasMissingLocal || serverHasPreResetBets || serverNeedsResetTimestamp) {
-            const restored = await restoreSimulationBets(eligibleLocal, effectiveResetIso).catch(() => null);
+          if (missingOnServer.length > 0 || serverHasPreResetBets || serverNeedsResetTimestamp) {
+            const restored = await restoreSimulationBets(
+              [...validServerBets, ...missingOnServer],
+              effectiveResetIso,
+            ).catch(() => null);
             if (restored && seqAtStart === betMutationSeqRef.current) {
               effectiveSimRes = restored;
             }
           }
           if (seqAtStart === betMutationSeqRef.current) {
-            saveLocalSimulationBets(
-              effectiveSimRes.bets,
-              effectiveSimRes.lastResetAt ?? effectiveResetIso,
+            const latestDeleted = loadLocalDeletedBetIds();
+            const cleanBets = effectiveSimRes.bets.filter(
+              (b) => !deletedBetIdsRef.current.has(b.id) && !latestDeleted.has(b.id),
             );
-            setSimData(effectiveSimRes);
+            const cleanRes =
+              cleanBets.length === effectiveSimRes.bets.length
+                ? effectiveSimRes
+                : { ...effectiveSimRes, bets: cleanBets };
+            saveLocalSimulationBets(
+              cleanRes.bets,
+              cleanRes.lastResetAt ?? effectiveResetIso,
+            );
+            setSimData(cleanRes);
           }
         }
 
@@ -823,7 +875,7 @@ export function SimulatorView({
     const byId = new Map<number, Set<string>>();
     const byKey = new Map<string, Set<string>>();
     for (const b of simData?.bets || []) {
-      const sig = betSignature(b.betFormat, b.selection);
+      const sig = getTicketSignature(b.betFormat, b.selection);
       const idSet = byId.get(b.raceId) || new Set<string>();
       idSet.add(sig);
       byId.set(b.raceId, idSet);
@@ -898,7 +950,7 @@ export function SimulatorView({
       const placedSetByKey = rk ? placedSignaturesByRace.byKey.get(rk) : undefined;
       const placedSetById = placedSignaturesByRace.byId.get(d.raceId);
       const bets = validTickets.map((t) => {
-        const sig = betSignature(t.format, t.selection);
+        const sig = getTicketSignature(t.format, t.selection);
         return {
           format: t.format,
           label: getDisplayFormatLabel(t.format, eff),
@@ -1172,7 +1224,7 @@ export function SimulatorView({
       setFeedback(raceBettingStatus.reason || 'Mises fermées : le départ de la course est atteint.');
       return;
     }
-    const sig = betSignature(betFormat, selectedNums);
+    const sig = getTicketSignature(betFormat, selectedNums);
     const rk = typeof raceDetail.raceKey === 'string' ? raceDetail.raceKey.trim().toUpperCase() : '';
     const alreadyPlaced = Boolean(
       (rk && placedSignaturesByRace.byKey.get(rk)?.has(sig)) ||
@@ -1216,10 +1268,22 @@ export function SimulatorView({
     setLeadSecDraft(autoBetLeadSec);
   }, [autoBetLeadSec]);
 
+  const persistedStakeScalePct = Math.max(
+    0,
+    Math.min(100, Math.round(engineConfig?.stakeScalePct ?? 100)),
+  );
+
+  useEffect(() => {
+    setStakeScaleDraft(persistedStakeScalePct);
+  }, [persistedStakeScalePct]);
+
   useEffect(() => {
     return () => {
       if (leadSaveTimerRef.current !== null) {
         window.clearTimeout(leadSaveTimerRef.current);
+      }
+      if (stakeScaleTimerRef.current !== null) {
+        window.clearTimeout(stakeScaleTimerRef.current);
       }
     };
   }, []);
@@ -1260,16 +1324,356 @@ export function SimulatorView({
     }, 250);
   };
 
+  const persistStakeScalePct = useCallback(
+    async (nextPct: number) => {
+      if (!engineConfig) return;
+      const clamped = Math.max(0, Math.min(100, Math.round(nextPct)));
+      setSavingStakeScale(true);
+      try {
+        const res = await saveEngineConfig({
+          ...engineConfig,
+          stakeScalePct: clamped,
+        });
+        onEngineConfigUpdated?.(res.config, res.summary ?? null);
+        await loadAll();
+      } catch (err) {
+        setRecFeedback({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Impossible d’enregistrer l’ajustement des mises.',
+        });
+      } finally {
+        setSavingStakeScale(false);
+      }
+    },
+    [engineConfig, loadAll, onEngineConfigUpdated],
+  );
+
+  const handleStakeScaleChange = (nextPct: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(nextPct)));
+    setStakeScaleDraft(clamped);
+    if (stakeScaleTimerRef.current !== null) {
+      window.clearTimeout(stakeScaleTimerRef.current);
+    }
+    stakeScaleTimerRef.current = window.setTimeout(() => {
+      stakeScaleTimerRef.current = null;
+      void persistStakeScalePct(clamped);
+    }, 250);
+  };
+
   const notifyNtfyEnabled =
     engineConfig?.notifyNtfyEnabled ?? simData?.autoBetting?.notifyNtfyEnabled ?? false;
   const persistedNtfyTopic =
     engineConfig?.notifyNtfyTopic ?? simData?.autoBetting?.notifyNtfyTopic ?? '';
+  const webPushCount = simData?.autoBetting?.webPushSubscriptionCount ?? 0;
+  const telegramEnabled = simData?.autoBetting?.telegramEnabled ?? false;
+  const telegramConfigured = simData?.autoBetting?.telegramConfigured ?? false;
+  const telegramHasToken = simData?.autoBetting?.telegramHasToken ?? false;
+  const telegramBotTokenMasked = simData?.autoBetting?.telegramBotTokenMasked ?? '';
+  const persistedTelegramChatId = simData?.autoBetting?.telegramChatId ?? '';
+
+  const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+  const isIOSDevice =
+    typeof navigator !== 'undefined' && /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const isStandalonePwa =
+    typeof window !== 'undefined' &&
+    (window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true);
+  const webPushSupported =
+    typeof window !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window;
 
   useEffect(() => {
     if (persistedNtfyTopic && !ntfyTopicDraft) {
       setNtfyTopicDraft(persistedNtfyTopic);
     }
   }, [persistedNtfyTopic, ntfyTopicDraft]);
+
+  useEffect(() => {
+    if (!telegramDirty && persistedTelegramChatId) {
+      setTelegramChatIdDraft(persistedTelegramChatId);
+    }
+  }, [persistedTelegramChatId, telegramDirty]);
+
+  useEffect(() => {
+    if (!webPushSupported || isInIframe) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration('/');
+        const existingSub = reg ? await reg.pushManager.getSubscription() : null;
+        if (!cancelled) {
+          setWebPushLocalActive(Boolean(existingSub));
+        }
+        if (existingSub) {
+          await subscribeWebPush(existingSub.toJSON(), navigator.userAgent.slice(0, 60)).catch(
+            () => null,
+          );
+        }
+      } catch {
+        // ignore service worker inspection failures
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [webPushSupported, isInIframe]);
+
+  const handleEnableWebPush = async () => {
+    if (isInIframe) {
+      setNtfyPanelOpen(true);
+      setRecFeedback({
+        type: 'err',
+        text: 'Ouvrez l’application directement dans le navigateur de votre téléphone (hors aperçu AI Studio) pour activer les notifications Push.',
+      });
+      return;
+    }
+    if (!webPushSupported) {
+      setNtfyPanelOpen(true);
+      setRecFeedback({
+        type: 'err',
+        text: isIOSDevice && !isStandalonePwa
+          ? 'Sur iPhone/iPad, ajoutez d’abord l’application à l’écran d’accueil (Partager → Sur l’écran d’accueil), puis ouvrez-la depuis l’icône Prob QG.'
+          : 'Ce navigateur ne prend pas en charge les notifications Push Web.',
+      });
+      return;
+    }
+
+    setSubscribingWebPush(true);
+    setRecFeedback(null);
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        setRecFeedback({
+          type: 'err',
+          text: 'Autorisation de notification refusée dans le navigateur. Autorisez les notifications dans les réglages du site puis réessayez.',
+        });
+        return;
+      }
+
+      const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      await navigator.serviceWorker.ready;
+      const { publicKey } = await fetchWebPushPublicKey();
+      const applicationServerKey = urlBase64ToUint8Array(publicKey);
+
+      let sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        try {
+          await subscribeWebPush(sub.toJSON(), navigator.userAgent.slice(0, 60));
+        } catch {
+          await sub.unsubscribe().catch(() => null);
+          sub = null;
+        }
+      }
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey,
+        });
+        await subscribeWebPush(sub.toJSON(), navigator.userAgent.slice(0, 60));
+      }
+
+      setWebPushLocalActive(true);
+      await loadAll();
+      const leadLbl = formatLeadLabel(leadSecDraft);
+      setRecFeedback({
+        type: 'ok',
+        text: `Notifications Push activées sur cet appareil (${leadLbl} avant chaque départ, gratuit et sans quota).`,
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Impossible d’activer les notifications Push sur cet appareil.',
+      });
+    } finally {
+      setSubscribingWebPush(false);
+    }
+  };
+
+  const handleDisableWebPush = async () => {
+    setSubscribingWebPush(true);
+    setRecFeedback(null);
+    try {
+      if (webPushSupported) {
+        const reg = await navigator.serviceWorker.getRegistration('/');
+        const sub = reg ? await reg.pushManager.getSubscription() : null;
+        if (sub) {
+          await unsubscribeWebPush(sub.endpoint);
+          await sub.unsubscribe();
+        }
+      }
+      setWebPushLocalActive(false);
+      await loadAll();
+      setRecFeedback({
+        type: 'ok',
+        text: 'Notifications Push désactivées sur cet appareil.',
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erreur lors de la désactivation.',
+      });
+    } finally {
+      setSubscribingWebPush(false);
+    }
+  };
+
+  const handleTestWebPush = async () => {
+    setTestingWebPush(true);
+    setRecFeedback(null);
+    try {
+      const res = await sendTestWebPush();
+      setRecFeedback({
+        type: 'ok',
+        text: `Notification test envoyée directement à ${res.sentCount} appareil${res.sentCount > 1 ? 's' : ''}.`,
+      });
+      await loadAll();
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Échec de l’envoi de la notification test.',
+      });
+    } finally {
+      setTestingWebPush(false);
+    }
+  };
+
+  const handleDetectTelegramChat = async () => {
+    const tokenInput = telegramTokenDraft.trim();
+    if (!tokenInput && !telegramHasToken) {
+      setRecFeedback({
+        type: 'err',
+        text: 'Collez d’abord le Bot Token fourni par @BotFather.',
+      });
+      return;
+    }
+    setDetectingTelegram(true);
+    setRecFeedback(null);
+    try {
+      const res = await detectTelegramChatId(tokenInput || undefined);
+      setTelegramChatIdDraft(res.chatId);
+      setTelegramTokenDraft('');
+      setTelegramDirty(false);
+      await loadAll();
+      setRecFeedback({
+        type: 'ok',
+        text: `Chat ID détecté (${res.chatLabel} · ${res.chatId}) et notifications Telegram activées (${leadSecDraft} s avant départ).`,
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de détecter votre Chat ID Telegram.',
+      });
+    } finally {
+      setDetectingTelegram(false);
+    }
+  };
+
+  const handleSaveTelegram = async (nextEnabled: boolean) => {
+    const tokenInput = telegramTokenDraft.trim();
+    const chatIdInput = telegramChatIdDraft.trim() || persistedTelegramChatId;
+    const botIdPrefix = (tokenInput || telegramBotTokenMasked).split(':')[0]?.trim() ?? '';
+    if (nextEnabled) {
+      if (!tokenInput && !telegramHasToken) {
+        setRecFeedback({
+          type: 'err',
+          text: 'Saisissez d’abord votre Bot Token Telegram (@BotFather).',
+        });
+        return;
+      }
+      if (!chatIdInput) {
+        setRecFeedback({
+          type: 'err',
+          text: 'Saisissez votre Chat ID ou cliquez sur « Détecter mon Chat ID » après avoir envoyé /start au bot.',
+        });
+        return;
+      }
+      if (botIdPrefix && chatIdInput === botIdPrefix) {
+        setRecFeedback({
+          type: 'err',
+          text: `Le numéro ${chatIdInput} est l’identifiant du bot lui-même (un bot ne peut pas s’envoyer de message). Envoyez /start à votre bot dans Telegram puis cliquez sur « Détecter mon Chat ID ».`,
+        });
+        return;
+      }
+    }
+    setSavingTelegram(true);
+    setRecFeedback(null);
+    try {
+      await saveTelegramConfig({
+        enabled: nextEnabled,
+        botToken: tokenInput || undefined,
+        chatId: chatIdInput,
+      });
+      setTelegramTokenDraft('');
+      setTelegramDirty(false);
+      await loadAll();
+      setRecFeedback({
+        type: 'ok',
+        text: nextEnabled
+          ? `Notifications Telegram activées (${leadSecDraft} s avant départ · 1 notification par pari).`
+          : 'Notifications Telegram désactivées.',
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible d’enregistrer la configuration Telegram.',
+      });
+    } finally {
+      setSavingTelegram(false);
+    }
+  };
+
+  const handleTestTelegram = async () => {
+    const tokenInput = telegramTokenDraft.trim();
+    const chatIdInput = telegramChatIdDraft.trim() || persistedTelegramChatId;
+    const botIdPrefix = (tokenInput || telegramBotTokenMasked).split(':')[0]?.trim() ?? '';
+    if ((!tokenInput && !telegramHasToken) || !chatIdInput) {
+      setRecFeedback({
+        type: 'err',
+        text: 'Renseignez le Bot Token et le Chat ID (ou détectez-le) avant d’envoyer un test.',
+      });
+      return;
+    }
+    if (botIdPrefix && chatIdInput === botIdPrefix) {
+      setRecFeedback({
+        type: 'err',
+        text: `Le numéro ${chatIdInput} est l’identifiant du bot lui-même (un bot ne peut pas s’envoyer de message). Envoyez /start à votre bot dans Telegram puis cliquez sur « Détecter mon Chat ID ».`,
+      });
+      return;
+    }
+    setTestingTelegram(true);
+    setRecFeedback(null);
+    try {
+      const shouldActivate = !telegramEnabled || telegramDirty || Boolean(tokenInput);
+      const res = await sendTestTelegramNotification({
+        botToken: tokenInput || undefined,
+        chatId: chatIdInput,
+        activateIfValid: shouldActivate,
+      });
+      if (shouldActivate) {
+        setTelegramTokenDraft('');
+        setTelegramDirty(false);
+      }
+      await loadAll();
+      setRecFeedback({
+        type: 'ok',
+        text: res.telegramEnabled
+          ? `Notification test envoyée sur Telegram et alertes automatiques activées (${leadSecDraft} s avant départ) !`
+          : 'Notification test envoyée sur Telegram ! Vérifiez votre conversation avec votre bot.',
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Échec de l’envoi sur Telegram.',
+      });
+    } finally {
+      setTestingTelegram(false);
+    }
+  };
 
   const generatePrivateNtfyTopic = () => {
     const bytes = new Uint8Array(6);
@@ -1303,8 +1707,8 @@ export function SimulatorView({
       setRecFeedback({
         type: 'ok',
         text: nextEnabled
-          ? `Notification mobile activée (${leadLbl} avant départ) sur le canal « ${res.config.notifyNtfyTopic || cleanTopic} ».`
-          : 'Notifications mobiles avant départ désactivées.',
+          ? `Notification ntfy activée (${leadLbl} avant départ) sur le canal « ${res.config.notifyNtfyTopic || cleanTopic} ».`
+          : 'Notifications ntfy désactivées.',
       });
     } catch (err) {
       setRecFeedback({
@@ -1382,8 +1786,8 @@ export function SimulatorView({
       setRecFeedback({
         type: 'ok',
         text: enabled
-          ? `Validation automatique activée : les paris recommandés sont validés côté serveur à ${effSec} s du départ (bloqués en dessous), même si la page est fermée.`
-          : 'Validation automatique avant départ désactivée (validation manuelle uniquement).',
+          ? `Validation automatique activée : enregistrement et notification à ${effSec} s avant départ.`
+          : 'Validation automatique et notifications pré-départ désactivées (validation manuelle uniquement).',
       });
     } catch (err) {
       setRecFeedback({
@@ -1398,6 +1802,7 @@ export function SimulatorView({
   const handleDeleteBet = async (id: string) => {
     betMutationSeqRef.current++;
     deletedBetIdsRef.current.add(id);
+    recordLocalDeletedBetIds([id]);
     const remaining = (simData?.bets || []).filter((b) => b.id !== id);
     if (remaining.length === 0) clearLocalSimulationBets();
     else saveLocalSimulationBets(remaining);
@@ -1409,13 +1814,19 @@ export function SimulatorView({
     setClearingPending(true);
     betMutationSeqRef.current++;
     try {
-      for (const b of simData?.bets || []) {
-        if (b.status === 'PENDING') deletedBetIdsRef.current.add(b.id);
+      const pendingIds = (simData?.bets || [])
+        .filter((b) => b.status === 'PENDING')
+        .map((b) => b.id);
+      for (const pid of pendingIds) {
+        deletedBetIdsRef.current.add(pid);
+      }
+      if (pendingIds.length > 0) {
+        recordLocalDeletedBetIds(pendingIds);
       }
       const remaining = (simData?.bets || []).filter((b) => b.status !== 'PENDING');
       if (remaining.length === 0) clearLocalSimulationBets();
       else saveLocalSimulationBets(remaining);
-      await clearPendingSimulationBets();
+      await clearPendingSimulationBets(pendingIds);
       setConfirmClearPending(false);
       await loadAll();
     } finally {
@@ -1426,8 +1837,12 @@ export function SimulatorView({
   const handleResetWallet = async () => {
     setResettingWallet(true);
     betMutationSeqRef.current++;
-    for (const b of simData?.bets || []) {
-      deletedBetIdsRef.current.add(b.id);
+    const allIds = (simData?.bets || []).map((b) => b.id);
+    for (const id of allIds) {
+      deletedBetIdsRef.current.add(id);
+    }
+    if (allIds.length > 0) {
+      recordLocalDeletedBetIds(allIds);
     }
     const resetAt = new Date().toISOString();
     clearLocalSimulationBets(resetAt);
@@ -1704,6 +2119,7 @@ export function SimulatorView({
                 onClick={() => void handleResetLossLimit()}
                 title="Réinitialise le verrouillage automatique lié au seuil de perte sur votre portefeuille actuel"
                 className={`inline-flex items-center gap-2 px-4 py-2 text-xs rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 text-white border ${
+                  (engineConfig?.autoLossLimitPct ?? simData.autoBetting?.autoLossLimitPct ?? 0) > 0 &&
                   simData.autoBetting?.lossLimitLocked
                     ? 'bg-rose-700 hover:bg-rose-800 border-rose-800 font-semibold ring-2 ring-rose-300 dark:ring-rose-800'
                     : 'bg-rose-600 hover:bg-rose-700 border-rose-600 font-medium'
@@ -1717,69 +2133,133 @@ export function SimulatorView({
         </div>
       </div>
 
-      {/* Dernier pari avant départ (60s–120s cutoff + notification lead time) */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
-          <label
-            htmlFor="sim-lead-seconds-slider"
-            className="text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
-          >
-            Dernier pari avant départ :
-          </label>
-          <div className="flex items-center gap-3 flex-1 max-w-md min-w-[220px]">
-            <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">60 s</span>
-            <input
-              id="sim-lead-seconds-slider"
-              type="range"
-              min={60}
-              max={120}
-              step={1}
-              disabled={!engineConfig}
-              value={leadSecDraft}
-              onChange={(e) => handleLeadSecondsChange(Number(e.target.value))}
-              className="w-full accent-emerald-700 cursor-pointer disabled:opacity-50"
-            />
-            <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">120 s</span>
-            <span className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0 min-w-[105px] text-right">
-              {leadSecDraft} s ({formatLeadLabel(leadSecDraft)})
+      {/* Dernier pari avant départ + Ajustement mises 0-100% */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-5 py-3.5 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
+            <label
+              htmlFor="sim-auto-validate-checkbox"
+              className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer select-none"
+            >
+              <input
+                id="sim-auto-validate-checkbox"
+                type="checkbox"
+                disabled={togglingAutoBet || !engineConfig}
+                checked={autoBetEnabled}
+                onChange={(e) => void handleToggleAutoValidate(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600 cursor-pointer disabled:opacity-50"
+              />
+              <span>Dernier pari avant départ :</span>
+            </label>
+            <div className="flex items-center gap-3 flex-1 max-w-md min-w-[220px]">
+              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">60 s</span>
+              <input
+                id="sim-lead-seconds-slider"
+                type="range"
+                min={60}
+                max={120}
+                step={1}
+                disabled={!engineConfig}
+                value={leadSecDraft}
+                onChange={(e) => handleLeadSecondsChange(Number(e.target.value))}
+                className="w-full accent-emerald-700 cursor-pointer disabled:opacity-50"
+              />
+              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">120 s</span>
+              <span className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0 min-w-[105px] text-right">
+                {leadSecDraft} s ({formatLeadLabel(leadSecDraft)})
+              </span>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              {autoBetEnabled
+                ? `Validation auto et notifications actives dans les ${leadSecDraft} s avant départ (1 notif par pari validé)`
+                : 'Validation auto et notifications pré-départ désactivées (validation manuelle uniquement)'}
+              {savingLeadSec ? ' · Enregistrement...' : ''}.
             </span>
           </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            Bloque l’enregistrement automatique des paris et envoie la notification mobile à {leadSecDraft} s du départ
-            {savingLeadSec ? ' · Enregistrement...' : ''}.
-          </span>
+
+          {(filters.discipline !== 'ALL' || filters.search.trim() || hasActiveRaceFilters) && (
+            <div className="flex flex-wrap items-center gap-3 text-xs shrink-0">
+              {filters.discipline !== 'ALL' && (
+                <span className="font-mono-num text-emerald-700 dark:text-emerald-400 font-medium">
+                  Discipline : {DISCIPLINE_LABELS[filters.discipline] || filters.discipline}
+                </span>
+              )}
+              {filters.search.trim() && (
+                <span className="font-mono-num text-emerald-700 dark:text-emerald-400 font-medium">
+                  Recherche : &ldquo;{filters.search.trim()}&rdquo;
+                </span>
+              )}
+              {hasActiveRaceFilters && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onFiltersChange({
+                      discipline: 'ALL',
+                      search: '',
+                      onlyWithTickets: false,
+                      onlySteamers: false,
+                    })
+                  }
+                  className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 underline cursor-pointer"
+                >
+                  Réinitialiser les filtres
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        {(filters.discipline !== 'ALL' || filters.search.trim() || hasActiveRaceFilters) && (
-          <div className="flex flex-wrap items-center gap-3 text-xs shrink-0">
-            {filters.discipline !== 'ALL' && (
-              <span className="font-mono-num text-emerald-700 dark:text-emerald-400 font-medium">
-                Discipline : {DISCIPLINE_LABELS[filters.discipline] || filters.discipline}
+        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
+            <label
+              htmlFor="sim-stake-scale-slider"
+              className="text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
+            >
+              Mises souhaitées Prob QG :
+            </label>
+            <div className="flex items-center gap-3 flex-1 max-w-md min-w-[220px]">
+              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">0 %</span>
+              <input
+                id="sim-stake-scale-slider"
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                disabled={!engineConfig}
+                value={stakeScaleDraft}
+                onChange={(e) => handleStakeScaleChange(Number(e.target.value))}
+                className="w-full accent-emerald-700 cursor-pointer disabled:opacity-50"
+              />
+              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">100 %</span>
+              <span className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0 min-w-[90px] text-right">
+                {stakeScaleDraft} %
               </span>
-            )}
-            {filters.search.trim() && (
-              <span className="font-mono-num text-emerald-700 dark:text-emerald-400 font-medium">
-                Recherche : &ldquo;{filters.search.trim()}&rdquo;
-              </span>
-            )}
-            {hasActiveRaceFilters && (
-              <button
-                type="button"
-                onClick={() =>
-                  onFiltersChange({
-                    discipline: 'ALL',
-                    search: '',
-                    onlyWithTickets: false,
-                    onlySteamers: false,
-                  })
-                }
-                className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 underline cursor-pointer"
-              >
-                Réinitialiser les filtres
-              </button>
-            )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {([0, 25, 50, 75, 100] as const).map((pct) => (
+                <button
+                  key={pct}
+                  type="button"
+                  disabled={!engineConfig}
+                  onClick={() => handleStakeScaleChange(pct)}
+                  className={`px-2 py-0.5 text-[11px] font-mono-num rounded border cursor-pointer transition-colors disabled:opacity-50 ${
+                    stakeScaleDraft === pct
+                      ? 'bg-emerald-700 text-white border-emerald-700'
+                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                  }`}
+                >
+                  {pct}%
+                </button>
+              ))}
+            </div>
           </div>
-        )}
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            {stakeScaleDraft <= 0
+              ? '0 % : aucune mise recommandée générée (0 €)'
+              : `${stakeScaleDraft} % des mises Kelly recommandées sur votre portefeuille 200 €`}
+            {savingStakeScale ? ' · Mise à jour...' : ''}
+          </span>
+        </div>
       </div>
 
       {/* 4 Wallet KPI Cards */}
@@ -2003,20 +2483,16 @@ export function SimulatorView({
         </div>
 
         <div className="px-6 py-2.5 bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-          <label className="inline-flex items-center gap-2.5 font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              disabled={togglingAutoBet || !engineConfig}
-              checked={autoBetEnabled}
-              onChange={(e) => void handleToggleAutoValidate(e.target.checked)}
-              className="w-4 h-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
-            />
-            <span>Validation auto des paris recommandés à {leadSecDraft} s du départ (bloqué en dessous)</span>
-          </label>
+          <span className="font-medium text-slate-700 dark:text-slate-300">
+            {autoBetEnabled
+              ? `Validation automatique active à ${leadSecDraft} s avant départ (pilotée par « Dernier pari avant départ » ci-dessus)`
+              : 'Validation automatique désactivée (validation manuelle uniquement · case « Dernier pari avant départ » ci-dessus)'}
+          </span>
           <div className="flex flex-wrap items-center gap-3 font-mono-num text-[11px]">
-            {simData.autoBetting?.lossLimitLocked ? (
+            {(engineConfig?.autoLossLimitPct ?? simData.autoBetting?.autoLossLimitPct ?? 0) > 0 &&
+            simData.autoBetting?.lossLimitLocked ? (
               <span className="text-rose-700 dark:text-rose-400 font-semibold">
-                Mises auto bloquées (seuil perte {Math.round((simData.autoBetting.autoLossLimitPct ?? 0) * 100)} % atteint · cliquez « Reset seuil perte »)
+                Mises auto bloquées (seuil perte {Math.round((simData.autoBetting?.autoLossLimitPct ?? 0) * 100)} % atteint · perte {(simData.autoBetting?.lossLimitCurrentLossEur ?? 0).toFixed(2)} €{simData.autoBetting?.lossLimitTriggerFloorEur != null ? ` · plancher ${simData.autoBetting.lossLimitTriggerFloorEur.toFixed(2)} €` : ''} · cliquez « Reset seuil perte »)
               </span>
             ) : simData.autoBetting?.dailyLimitReached ? (
               <span className="text-amber-700 dark:text-amber-400 font-semibold">
@@ -2025,109 +2501,371 @@ export function SimulatorView({
             ) : (
               <span className="text-slate-600 dark:text-slate-400">
                 {autoBetEnabled
-                  ? `Actif côté serveur (T-${leadSecDraft}s, bloqué en dessous, même page fermée)${autoPlacedTodayCount > 0 ? ` · ${autoPlacedTodayCount} validé${autoPlacedTodayCount > 1 ? 's' : ''} auto aujourd’hui` : ''}${(simData.autoBetting?.maxDailyAutoStakeEur ?? 0) > 0 ? ` · Jour ${(simData.autoBetting?.todayTotalStake ?? 0).toFixed(0)}/${simData.autoBetting?.maxDailyAutoStakeEur?.toFixed(0)} €` : ''}`
-                  : 'Désactivé · Validation manuelle uniquement'}
+                  ? `Serveur actif (${leadSecDraft} s)${autoPlacedTodayCount > 0 ? ` · ${autoPlacedTodayCount} validé${autoPlacedTodayCount > 1 ? 's' : ''} auto aujourd’hui` : ''}${(simData.autoBetting?.maxDailyAutoStakeEur ?? 0) > 0 ? ` · Jour ${(simData.autoBetting?.todayTotalStake ?? 0).toFixed(0)}/${simData.autoBetting?.maxDailyAutoStakeEur?.toFixed(0)} €` : ''}${(simData.autoBetting?.autoLossLimitPct ?? 0) > 0 && simData.autoBetting?.lossLimitTriggerFloorEur != null ? ` · Seuil perte ${Math.round((simData.autoBetting?.autoLossLimitPct ?? 0) * 100)} % (plancher ${simData.autoBetting.lossLimitTriggerFloorEur.toFixed(2)} €)` : ''}`
+                  : 'Mode manuel'}
               </span>
             )}
           </div>
         </div>
 
-        {/* Free Mobile Notification (ntfy.sh) configured before start */}
+        {/* Notifications : Telegram (recommandé) + Push direct Web + ntfy optionnel */}
         <div className="bg-slate-50/40 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800">
           <div className="px-6 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-            <label className="inline-flex items-center gap-2.5 font-medium text-slate-800 dark:text-slate-200 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                disabled={savingNtfy || !engineConfig}
-                checked={notifyNtfyEnabled}
-                onChange={(e) => void handleToggleNtfy(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
-              />
+            <div className="inline-flex items-center gap-2.5 font-medium text-slate-800 dark:text-slate-200">
               <Bell className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
-              <span>Notification téléphone gratuite à {formatLeadLabel(leadSecDraft)} ({leadSecDraft} s) du départ (via app ntfy)</span>
-            </label>
-            <div className="flex flex-wrap items-center gap-3">
-              {notifyNtfyEnabled && persistedNtfyTopic ? (
-                <span className="font-mono-num text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
-                  Actif · canal {persistedNtfyTopic}
-                </span>
-              ) : (
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Gratuit, sans compte · iPhone &amp; Android
+              <span>
+                Notifications (1 par pari à jouer) · {leadSecDraft} s avant départ
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {telegramEnabled && telegramConfigured && (
+                <span className="font-mono-num text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold">
+                  Telegram actif
                 </span>
               )}
+              {!telegramEnabled && telegramConfigured && (
+                <button
+                  type="button"
+                  disabled={savingTelegram}
+                  onClick={() => void handleSaveTelegram(true)}
+                  className="px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/60 disabled:opacity-50 rounded cursor-pointer whitespace-nowrap"
+                >
+                  {savingTelegram ? 'Activation...' : 'Telegram en pause · Activer'}
+                </button>
+              )}
+              {(webPushCount > 0 || webPushLocalActive) && (
+                <span className="font-mono-num text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
+                  Push actif · {Math.max(webPushCount, webPushLocalActive ? 1 : 0)} appareil
+                  {Math.max(webPushCount, webPushLocalActive ? 1 : 0) > 1 ? 's' : ''}
+                </span>
+              )}
+              {notifyNtfyEnabled && persistedNtfyTopic && (
+                <span className="font-mono-num text-[11px] text-amber-700 dark:text-amber-400 font-medium">
+                  ntfy actif · {persistedNtfyTopic}
+                </span>
+              )}
+              {!(telegramEnabled && telegramConfigured) &&
+                !telegramConfigured &&
+                webPushCount === 0 &&
+                !webPushLocalActive &&
+                !(notifyNtfyEnabled && persistedNtfyTopic) && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Telegram (gratuit &amp; illimité) ou Push direct · iPhone &amp; Android
+                  </span>
+                )}
+
+              {telegramConfigured && (
+                <button
+                  type="button"
+                  disabled={testingTelegram}
+                  onClick={() => void handleTestTelegram()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-sky-800 dark:text-sky-200 bg-sky-50 dark:bg-sky-950/60 border border-sky-300 dark:border-sky-700 hover:bg-sky-100 dark:hover:bg-sky-900/60 disabled:opacity-50 rounded cursor-pointer whitespace-nowrap"
+                >
+                  <Send className="w-3 h-3" />
+                  {testingTelegram ? 'Envoi...' : 'Tester Telegram'}
+                </button>
+              )}
+
+              {!isInIframe && (
+                <button
+                  type="button"
+                  disabled={subscribingWebPush}
+                  onClick={() =>
+                    void (webPushLocalActive ? handleDisableWebPush() : handleEnableWebPush())
+                  }
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                    webPushLocalActive
+                      ? 'text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50'
+                      : 'text-white bg-emerald-700 hover:bg-emerald-800'
+                  }`}
+                >
+                  {subscribingWebPush
+                    ? 'Activation...'
+                    : webPushLocalActive
+                      ? 'Désactiver Push'
+                      : 'Activer Push ici'}
+                </button>
+              )}
+
+              {(webPushCount > 0 || webPushLocalActive) && (
+                <button
+                  type="button"
+                  disabled={testingWebPush}
+                  onClick={() => void handleTestWebPush()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/60 border border-teal-300 dark:border-teal-700 hover:bg-teal-100 dark:hover:bg-teal-900/60 disabled:opacity-50 rounded cursor-pointer whitespace-nowrap"
+                >
+                  <Send className="w-3 h-3" />
+                  {testingWebPush ? 'Envoi...' : 'Tester Push'}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setNtfyPanelOpen((o) => !o)}
                 className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-slate-400 rounded cursor-pointer whitespace-nowrap"
               >
-                {ntfyPanelOpen ? 'Masquer config tél' : 'Configurer sur mon tél'}
+                {ntfyPanelOpen ? 'Masquer config notifs' : 'Configurer Telegram / Push'}
                 {ntfyPanelOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
               </button>
             </div>
           </div>
 
           {ntfyPanelOpen && (
-            <div className="px-6 py-4 border-t border-slate-200/80 dark:border-slate-800 space-y-3 text-xs bg-white/70 dark:bg-slate-900/80">
-              <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-300">
-                <li>
-                  Installez l’application gratuite <strong>ntfy</strong> sur votre téléphone (App Store iPhone ou Google Play Android — aucun compte à créer).
-                </li>
-                <li>
-                  Créez ou choisissez un nom de canal privé ci-dessous, puis dans l’app <strong>ntfy</strong> appuyez sur <strong>+</strong> (S’abonner) et saisissez exactement ce nom.
-                </li>
-                <li>
-                  Cliquez sur <strong>Tester sur mon tél</strong> : vous recevez aussitôt la notification <strong>Pari PMU</strong> ({formatLeadLabel(leadSecDraft)} avant chaque course éligible, même PC éteint).
-                </li>
-              </ol>
+            <div className="px-6 py-4 border-t border-slate-200/80 dark:border-slate-800 space-y-5 text-xs bg-white/70 dark:bg-slate-900/80">
+              {/* Section 1 : Telegram */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    1. Notifications Telegram (recommandé : gratuit, illimité, instantané sur iPhone, Android &amp; PC)
+                  </div>
+                  <span
+                    className={`font-mono-num text-[11px] font-semibold ${
+                      telegramEnabled && telegramConfigured
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : telegramConfigured
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {telegramEnabled && telegramConfigured
+                      ? `Actif · Chat ID ${persistedTelegramChatId}`
+                      : telegramConfigured
+                        ? `Configuré (en pause) · Chat ID ${persistedTelegramChatId}`
+                        : 'Non configuré'}
+                  </span>
+                </div>
 
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <input
-                  type="text"
-                  value={ntfyTopicDraft}
-                  onChange={(e) => setNtfyTopicDraft(e.target.value)}
-                  placeholder="ex: probqg-pmu-a1b2c3d4"
-                  className="flex-1 min-w-[220px] max-w-sm px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
-                />
-                <button
-                  type="button"
-                  onClick={() => setNtfyTopicDraft(generatePrivateNtfyTopic())}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer whitespace-nowrap"
-                >
-                  Générer un canal
-                </button>
-                <button
-                  type="button"
-                  disabled={!ntfyTopicDraft.trim()}
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(ntfyTopicDraft.trim()).then(() => {
-                      setCopiedNtfyTopic(true);
-                      setTimeout(() => setCopiedNtfyTopic(false), 1800);
-                    });
-                  }}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
-                >
-                  <Copy className="w-3 h-3" />
-                  {copiedNtfyTopic ? 'Copié' : 'Copier'}
-                </button>
-                <button
-                  type="button"
-                  disabled={savingNtfy || !engineConfig}
-                  onClick={() => void handleSaveNtfy(true, ntfyTopicDraft)}
-                  className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
-                >
-                  {savingNtfy ? 'Enregistrement...' : 'Enregistrer & Activer'}
-                </button>
-                <button
-                  type="button"
-                  disabled={testingNtfy || !ntfyTopicDraft.trim()}
-                  onClick={() => void handleTestNtfy()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/60 border border-teal-300 dark:border-teal-700 hover:bg-teal-100 dark:hover:bg-teal-900/60 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
-                >
-                  <Send className="w-3 h-3" />
-                  {testingNtfy ? 'Envoi...' : 'Tester sur mon tél'}
-                </button>
+                <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-300 leading-relaxed bg-slate-50/90 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-md p-3">
+                  <li>
+                    Ouvrez <strong>Telegram</strong>, recherchez <strong>@BotFather</strong> (compte certifié bleu) et envoyez la commande <code className="font-mono-num px-1 py-0.5 bg-slate-200/70 dark:bg-slate-800 rounded">/newbot</code>.
+                  </li>
+                  <li>
+                    Donnez un nom (ex. <em>Prob QG Paris</em>) puis un identifiant finissant par <code className="font-mono-num px-1 py-0.5 bg-slate-200/70 dark:bg-slate-800 rounded">bot</code> (ex. <em>probqg_alertes_bot</em>). BotFather vous répond avec votre <strong>Bot Token</strong> (ex. <code className="font-mono-num">7123456:AAH...</code>).
+                  </li>
+                  <li>
+                    Ouvrez votre nouveau bot (lien <code className="font-mono-num">t.me/...</code> donné par BotFather) et appuyez sur <strong>Démarrer</strong> (ou envoyez <code className="font-mono-num">/start</code>).
+                  </li>
+                  <li>
+                    Collez le <strong>Bot Token</strong> ci-dessous, cliquez sur <strong>Détecter mon Chat ID</strong>, puis sur <strong>Enregistrer &amp; Activer</strong> et <strong>Tester Telegram</strong>.
+                  </li>
+                </ol>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <label className="space-y-1 block">
+                    <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                      Bot Token (@BotFather)
+                    </span>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      value={telegramTokenDraft}
+                      onChange={(e) => {
+                        setTelegramTokenDraft(e.target.value);
+                        setTelegramDirty(true);
+                      }}
+                      placeholder={
+                        telegramHasToken
+                          ? `Enregistré (${telegramBotTokenMasked}) · laisser vide pour conserver`
+                          : 'ex: 7123456789:AAH...'
+                      }
+                      className="w-full px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                    />
+                  </label>
+                  <label className="space-y-1 block">
+                    <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                      Chat ID Telegram (votre compte, jamais celui du bot)
+                    </span>
+                    <input
+                      type="text"
+                      value={telegramChatIdDraft}
+                      onChange={(e) => {
+                        setTelegramChatIdDraft(e.target.value);
+                        setTelegramDirty(true);
+                      }}
+                      placeholder="Cliquez « Détecter mon Chat ID » après /start"
+                      className="w-full px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={detectingTelegram || (!telegramTokenDraft.trim() && !telegramHasToken)}
+                    onClick={() => void handleDetectTelegramChat()}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    {detectingTelegram ? 'Détection...' : 'Détecter mon Chat ID'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      savingTelegram ||
+                      (!telegramTokenDraft.trim() && !telegramHasToken) ||
+                      (!telegramChatIdDraft.trim() && !persistedTelegramChatId)
+                    }
+                    onClick={() => void handleSaveTelegram(true)}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    {savingTelegram ? 'Enregistrement...' : 'Enregistrer & Activer'}
+                  </button>
+                  {telegramEnabled && (
+                    <button
+                      type="button"
+                      disabled={savingTelegram}
+                      onClick={() => void handleSaveTelegram(false)}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      Désactiver Telegram
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={
+                      testingTelegram ||
+                      (!telegramTokenDraft.trim() && !telegramHasToken) ||
+                      (!telegramChatIdDraft.trim() && !persistedTelegramChatId)
+                    }
+                    onClick={() => void handleTestTelegram()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-800 dark:text-sky-200 bg-sky-50 dark:bg-sky-950/60 border border-sky-300 dark:border-sky-700 hover:bg-sky-100 dark:hover:bg-sky-900/60 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    <Send className="w-3 h-3" />
+                    {testingTelegram ? 'Envoi...' : 'Tester Telegram'}
+                  </button>
+                </div>
               </div>
+
+              {/* Section 2 : Direct Web Push */}
+              <details className="pt-3 border-t border-slate-200/80 dark:border-slate-800">
+                <summary className="cursor-pointer font-semibold text-slate-800 dark:text-slate-200 hover:text-slate-950 dark:hover:text-white select-none">
+                  2. Notifications Push directes navigateur (sans Telegram)
+                </summary>
+                <div className="pt-3 space-y-2">
+                  <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Envoie 1 alerte par pari directement via Apple/Google sur votre téléphone, même application fermée.
+                  </p>
+                  <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-300">
+                    <li>
+                      <strong>Sur Android (Chrome)</strong> : ouvrez l’URL de l’application directement dans Chrome sur votre téléphone, puis appuyez sur <strong>Activer sur cet appareil</strong>.
+                    </li>
+                    <li>
+                      <strong>Sur iPhone / iPad (Safari)</strong> : ouvrez l’URL de l’application dans Safari, touchez <strong>Partager</strong> → <strong>Sur l’écran d’accueil</strong>, ouvrez l’icône <strong>Prob QG</strong>, puis touchez <strong>Activer sur cet appareil</strong>.
+                    </li>
+                    <li>
+                      Appuyez sur <strong>Tester Push</strong> : vous recevez immédiatement la notification ({leadSecDraft} s avant départ).
+                    </li>
+                  </ol>
+
+                  {isInIframe && (
+                    <div className="px-3 py-2 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
+                      Vous consultez l’application dans un aperçu intégré : ouvrez l’URL de l’application directement dans le navigateur de votre téléphone pour activer le Push sur votre mobile (ou utilisez Telegram ci-dessus qui fonctionne partout).
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={subscribingWebPush}
+                      onClick={() =>
+                        void (webPushLocalActive ? handleDisableWebPush() : handleEnableWebPush())
+                      }
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      {subscribingWebPush
+                        ? 'Activation...'
+                        : webPushLocalActive
+                          ? 'Désactiver sur cet appareil'
+                          : 'Activer sur cet appareil'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={testingWebPush || (webPushCount === 0 && !webPushLocalActive)}
+                      onClick={() => void handleTestWebPush()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/60 border border-teal-300 dark:border-teal-700 hover:bg-teal-100 dark:hover:bg-teal-900/60 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      <Send className="w-3 h-3" />
+                      {testingWebPush ? 'Envoi...' : 'Tester Push'}
+                    </button>
+                    {webPushCount > 0 && !webPushLocalActive && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void unsubscribeWebPush(undefined, true).then(() => loadAll());
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap"
+                      >
+                        Supprimer les anciens appareils ({webPushCount})
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </details>
+
+              {/* Section 3 : ntfy fallback */}
+              <details className="pt-2 border-t border-slate-200/80 dark:border-slate-800">
+                <summary className="cursor-pointer font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 select-none">
+                  3. Option secondaire : canal ntfy.sh (sujet au quota IP gratuit 429)
+                </summary>
+                <div className="pt-3 space-y-2.5">
+                  <label className="inline-flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      disabled={savingNtfy || !engineConfig}
+                      checked={notifyNtfyEnabled}
+                      onChange={(e) => void handleToggleNtfy(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                    />
+                    <span>Activer aussi l’envoi vers ntfy.sh</span>
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={ntfyTopicDraft}
+                      onChange={(e) => setNtfyTopicDraft(e.target.value)}
+                      placeholder="ex: probqg-pmu-a1b2c3d4"
+                      className="flex-1 min-w-[220px] max-w-sm px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setNtfyTopicDraft(generatePrivateNtfyTopic())}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      Générer un canal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!ntfyTopicDraft.trim()}
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(ntfyTopicDraft.trim()).then(() => {
+                          setCopiedNtfyTopic(true);
+                          setTimeout(() => setCopiedNtfyTopic(false), 1800);
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      <Copy className="w-3 h-3" />
+                      {copiedNtfyTopic ? 'Copié' : 'Copier'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingNtfy || !engineConfig}
+                      onClick={() => void handleSaveNtfy(true, ntfyTopicDraft)}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-700 hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      {savingNtfy ? 'Enregistrement...' : 'Enregistrer ntfy'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={testingNtfy || !ntfyTopicDraft.trim()}
+                      onClick={() => void handleTestNtfy()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-200 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      <Send className="w-3 h-3" />
+                      {testingNtfy ? 'Envoi...' : 'Tester ntfy'}
+                    </button>
+                  </div>
+                </div>
+              </details>
             </div>
           )}
         </div>
@@ -2774,6 +3512,84 @@ export function SimulatorView({
               </button>
             )}
 
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <label htmlFor="sim-stake-pct-slider" className="text-slate-500 dark:text-slate-400">
+                  Ajuster la mise souhaitée (0 à 100 % du solde disponible)
+                </label>
+                <span className="font-mono-num font-semibold text-emerald-700 dark:text-emerald-400">
+                  {wallet.availableBalance > 0
+                    ? `${Math.min(100, Math.max(0, Math.round((stake / wallet.availableBalance) * 100)))} %`
+                    : '0 %'}
+                </span>
+              </div>
+              <input
+                id="sim-stake-pct-slider"
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                disabled={wallet.availableBalance <= 0}
+                value={
+                  wallet.availableBalance > 0
+                    ? Math.min(100, Math.max(0, Math.round((stake / wallet.availableBalance) * 100)))
+                    : 0
+                }
+                onChange={(e) => {
+                  const pct = Math.max(0, Math.min(100, Number(e.target.value)));
+                  if (pct === 0 || wallet.availableBalance <= 0) {
+                    setStake(0);
+                    return;
+                  }
+                  const raw = (wallet.availableBalance * pct) / 100;
+                  const step = activeRule.stakeStepEur || 0.5;
+                  const stepped = Math.round(raw / step) * step;
+                  const clamped =
+                    wallet.availableBalance >= minAllowedStake
+                      ? Math.max(minAllowedStake, Math.min(wallet.availableBalance, stepped))
+                      : Math.min(wallet.availableBalance, stepped);
+                  setStake(Number(clamped.toFixed(2)));
+                }}
+                className="w-full accent-emerald-700 cursor-pointer disabled:opacity-50"
+              />
+              <div className="grid grid-cols-5 gap-1">
+                {([0, 25, 50, 75, 100] as const).map((pct) => {
+                  const currentPct =
+                    wallet.availableBalance > 0
+                      ? Math.min(100, Math.max(0, Math.round((stake / wallet.availableBalance) * 100)))
+                      : 0;
+                  return (
+                    <button
+                      key={pct}
+                      type="button"
+                      disabled={wallet.availableBalance <= 0 && pct > 0}
+                      onClick={() => {
+                        if (pct === 0 || wallet.availableBalance <= 0) {
+                          setStake(0);
+                          return;
+                        }
+                        const raw = (wallet.availableBalance * pct) / 100;
+                        const step = activeRule.stakeStepEur || 0.5;
+                        const stepped = Math.round(raw / step) * step;
+                        const clamped =
+                          wallet.availableBalance >= minAllowedStake
+                            ? Math.max(minAllowedStake, Math.min(wallet.availableBalance, stepped))
+                            : Math.min(wallet.availableBalance, stepped);
+                        setStake(Number(clamped.toFixed(2)));
+                      }}
+                      className={`py-1 text-[11px] font-mono-num rounded border cursor-pointer transition-colors disabled:opacity-45 ${
+                        currentPct === pct
+                          ? 'bg-emerald-700 text-white border-emerald-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                      }`}
+                    >
+                      {pct}%
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="space-y-1">
               <label htmlFor="sim-stake-input" className="block text-[11px] text-slate-500 dark:text-slate-400">
                 Ou saisir une mise personnalisée (€ · min. PMU {minAllowedStake.toFixed(2)} €)
@@ -2784,7 +3600,7 @@ export function SimulatorView({
               <input
                 id="sim-stake-input"
                 type="number"
-                min={minAllowedStake}
+                min={0}
                 max={
                   raceBettingStatus.allowed
                     ? Math.max(minAllowedStake, Math.floor(wallet.availableBalance))
@@ -3201,136 +4017,172 @@ export function SimulatorView({
                   </th>
                   <th
                     className="py-2.5 px-2.5 text-center whitespace-nowrap"
-                    title="M = pari placé hors recommandation Prob QG (vert si gagnant, rouge si perdant)"
+                    title="M = pari manuel placé hors recommandation Prob QG (vert si gagnant, rouge si perdant)"
                   >
                     Hors rec.
                   </th>
                   <th className="py-2.5 pr-4 pl-1 w-8" aria-label="Actions" />
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+              <tbody className="text-xs">
                 {sortedBets.map((b) => {
                   const rule = PMU_RULES[b.betFormat];
                   const dt = b.raceStartTime || b.createdAt;
-                  const outsideRec = isBetOutsideRecommendation(b);
+                  const outsideRec = !b.autoPlaced && isBetOutsideRecommendation(b);
+                  const hasReason = Boolean(b.outcomeReason);
                   return (
-                    <tr key={b.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
-                      <td className="py-3 px-4">
-                        <div className="font-mono-num font-semibold text-slate-900 dark:text-slate-100">
-                          {b.raceKey}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[160px]">
-                          {b.hippodrome}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-mono-num tabular-nums whitespace-nowrap">
-                        <div className="font-medium text-slate-900 dark:text-slate-100">{fmtDateShort(dt)}</div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">{fmtTimeShort(dt)}</div>
-                      </td>
-                      <td className="py-3 px-3 font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                        <span title={rule?.tooltip} className="cursor-help">
-                          {rule?.label ?? b.betFormat}
-                        </span>
-                        {b.autoPlaced && (
-                          <div className="text-[10px] font-mono-num text-teal-700 dark:text-teal-400 font-medium">
-                            Auto T-1m
+                    <Fragment key={b.id}>
+                      <tr
+                        className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors ${
+                          hasReason ? '' : 'border-b border-slate-200 dark:border-slate-800'
+                        }`}
+                      >
+                        <td className="py-3 px-4">
+                          <div className="font-mono-num font-semibold text-slate-900 dark:text-slate-100">
+                            {b.raceKey}
                           </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 font-mono-num text-slate-900 dark:text-slate-100">
-                        {b.selectionLabel}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono-num tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {typeof b.modelProb === 'number' && Number.isFinite(b.modelProb)
-                          ? `${(b.modelProb * 100).toFixed(1)}%`
-                          : '—'}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono-num tabular-nums whitespace-nowrap">
-                        {typeof b.evExpected === 'number' && Number.isFinite(b.evExpected) ? (
-                          <span
-                            className={
-                              b.evExpected >= 0
-                                ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                                : 'text-rose-700 dark:text-rose-400'
-                            }
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[160px]">
+                            {b.hippodrome}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 font-mono-num tabular-nums whitespace-nowrap">
+                          <div className="font-medium text-slate-900 dark:text-slate-100">{fmtDateShort(dt)}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">{fmtTimeShort(dt)}</div>
+                        </td>
+                        <td className="py-3 px-3 font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                          <span title={rule?.tooltip} className="cursor-help">
+                            {rule?.label ?? b.betFormat}
+                          </span>
+                          {b.autoPlaced && (
+                            <div className="text-[10px] font-mono-num text-teal-700 dark:text-teal-400 font-medium">
+                              Auto T-{autoBetLeadSec}s
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 font-mono-num text-slate-900 dark:text-slate-100">
+                          {b.selectionLabel}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono-num tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {typeof b.modelProb === 'number' && Number.isFinite(b.modelProb)
+                            ? `${(b.modelProb * 100).toFixed(1)}%`
+                            : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono-num tabular-nums whitespace-nowrap">
+                          {typeof b.evExpected === 'number' && Number.isFinite(b.evExpected) ? (
+                            <span
+                              className={
+                                b.evExpected >= 0
+                                  ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                  : 'text-rose-700 dark:text-rose-400'
+                              }
+                            >
+                              {b.evExpected >= 0 ? '+' : ''}
+                              {(b.evExpected * 100).toFixed(1)}%
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono-num tabular-nums text-slate-700 dark:text-slate-300">
+                          {b.oddsAtBet.toFixed(2)}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono-num tabular-nums text-slate-900 dark:text-slate-100">
+                          {b.stake.toFixed(2)} €
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono-num tabular-nums text-slate-900 dark:text-slate-100">
+                          {b.status === 'PENDING' ? '—' : `${b.payoutReturn.toFixed(2)} €`}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono-num tabular-nums">
+                          {b.status === 'PENDING' ? (
+                            <span className="text-slate-400">—</span>
+                          ) : (
+                            <span
+                              className={
+                                b.netProfit >= 0
+                                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                  : 'text-rose-700 dark:text-rose-400'
+                              }
+                            >
+                              {b.netProfit >= 0 ? `+${b.netProfit.toFixed(2)}` : b.netProfit.toFixed(2)} €
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          {b.status === 'PENDING' ? (
+                            <span className="text-amber-700 dark:text-amber-400 font-medium">En attente</span>
+                          ) : b.status === 'WON' ? (
+                            <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                              Gagnant{b.winRank ? ` · ${b.winRank}` : ''}
+                            </span>
+                          ) : (
+                            <span className="text-rose-700 dark:text-rose-400">Perdant</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-2.5 text-center whitespace-nowrap">
+                          {outsideRec ? (
+                            <span
+                              title={
+                                b.status === 'WON'
+                                  ? 'Pari manuel hors recommandation Prob QG (gagnant)'
+                                  : b.status === 'LOST'
+                                    ? 'Pari manuel hors recommandation Prob QG (perdant)'
+                                    : 'Pari manuel hors recommandation Prob QG (en attente)'
+                              }
+                              className={`font-mono-num font-bold ${
+                                b.status === 'WON'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : b.status === 'LOST'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              M
+                            </span>
+                          ) : (
+                            <span className="text-slate-300 dark:text-slate-600">—</span>
+                          )}
+                        </td>
+                        <td className="py-3 pr-4 pl-1 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteBet(b.id)}
+                            title={b.status === 'PENDING' ? 'Annuler ce pari en attente' : 'Supprimer ce pari'}
+                            className="text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 cursor-pointer"
                           >
-                            {b.evExpected >= 0 ? '+' : ''}
-                            {(b.evExpected * 100).toFixed(1)}%
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono-num tabular-nums text-slate-700 dark:text-slate-300">
-                        {b.oddsAtBet.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono-num tabular-nums text-slate-900 dark:text-slate-100">
-                        {b.stake.toFixed(2)} €
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono-num tabular-nums text-slate-900 dark:text-slate-100">
-                        {b.status === 'PENDING' ? '—' : `${b.payoutReturn.toFixed(2)} €`}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono-num tabular-nums">
-                        {b.status === 'PENDING' ? (
-                          <span className="text-slate-400">—</span>
-                        ) : (
-                          <span
-                            className={
-                              b.netProfit >= 0
-                                ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
-                                : 'text-rose-700 dark:text-rose-400'
-                            }
-                          >
-                            {b.netProfit >= 0 ? `+${b.netProfit.toFixed(2)}` : b.netProfit.toFixed(2)} €
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-right whitespace-nowrap">
-                        {b.status === 'PENDING' ? (
-                          <span className="text-amber-700 dark:text-amber-400 font-medium">En attente</span>
-                        ) : b.status === 'WON' ? (
-                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                            Gagnant{b.winRank ? ` · ${b.winRank}` : ''}
-                          </span>
-                        ) : (
-                          <span className="text-rose-700 dark:text-rose-400">Perdant</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-2.5 text-center whitespace-nowrap">
-                        {outsideRec ? (
-                          <span
-                            title={
-                              b.status === 'WON'
-                                ? 'Pari hors recommandation Prob QG (gagnant)'
-                                : b.status === 'LOST'
-                                  ? 'Pari hors recommandation Prob QG (perdant)'
-                                  : 'Pari hors recommandation Prob QG (en attente)'
-                            }
-                            className={`font-mono-num font-bold ${
-                              b.status === 'WON'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : b.status === 'LOST'
-                                  ? 'text-rose-600 dark:text-rose-400'
-                                  : 'text-slate-500 dark:text-slate-400'
-                            }`}
-                          >
-                            M
-                          </span>
-                        ) : (
-                          <span className="text-slate-300 dark:text-slate-600">—</span>
-                        )}
-                      </td>
-                      <td className="py-3 pr-4 pl-1 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteBet(b.id)}
-                          title={b.status === 'PENDING' ? 'Annuler ce pari en attente' : 'Supprimer ce pari'}
-                          className="text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </td>
-                    </tr>
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                      {hasReason && (
+                        <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/20">
+                          <td colSpan={13} className="pt-0 pb-2.5 px-4">
+                            <div
+                              className={`pl-3 border-l-2 text-[11px] leading-relaxed ${
+                                b.status === 'WON'
+                                  ? 'border-emerald-500 text-emerald-900 dark:text-emerald-200'
+                                  : b.status === 'LOST'
+                                    ? 'border-rose-500 text-rose-900 dark:text-rose-200'
+                                    : 'border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              <span className="font-semibold">
+                                {b.status === 'WON'
+                                  ? 'Raison du gain : '
+                                  : b.status === 'LOST'
+                                    ? 'Raison de la perte : '
+                                    : 'Analyse pré-course : '}
+                              </span>
+                              <span>{b.outcomeReason}</span>
+                              {b.outcomeLesson && (
+                                <span className="ml-2 text-slate-600 dark:text-slate-400">
+                                  · {b.outcomeLesson}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>

@@ -5,7 +5,7 @@
 2. **Master Gate Parent Link**: No `settings` or `simulationBets` subcollection document can be created or updated unless the parent `/users/{userId}` profile document exists and is owned by `request.auth.uid`.
 3. **Immutable Ownership & Timestamps**: `ownerId`, `betId` (for simulation bets), and `createdAt` cannot be modified after creation. Both `createdAt` (on create) and `updatedAt` (on create and update) MUST equal `request.time`.
 4. **Terminal State Locking**: Once a `SimulationBet` transitions from `PENDING` to `WON` or `LOST`, no subsequent update may mutate its settled payout, stake, status, or selection. (Clearing history deletes the document via `allow delete: if isOwner(userId)`.)
-5. **Strict Schema & Bounds**: All IDs match `^[a-zA-Z0-9_-]+$` (`<= 128` chars), all strings enforce explicit `.size()` bounds, `enabledFormats` is bounded (`<= 14`), `selection` is bounded (`1..8` numeric entries), and `hasAll` / `hasOnly` reject any shadow/ghost field.
+5. **Strict Schema & Bounds**: All IDs match `^[a-zA-Z0-9_-]+$` (`<= 128` chars), all strings enforce explicit `.size()` bounds, `enabledFormats` is bounded (`<= 14`), `selection` is bounded (`1..8` numeric entries), `stakeScalePct` is bounded (`0..100`), `bankroll` is bounded (`50..10000000`, default `200`), optional `outcomeReason` / `outcomeLesson` are bounded (`<= 600`), and `hasAll` / `hasOnly` reject any shadow/ghost or retired field (`pmuPool` disallowed in incoming writes).
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
 1. **Unauthenticated Read/Write**: Reading `/users/uid1/simulationBets/b1` with `auth == null` -> `PERMISSION_DENIED`.

@@ -74,7 +74,7 @@ export class WalkForwardCalibrator {
 
   public calibrate(rawProb: number, odds: number, mode: 'NONE' | 'PLATT' | 'PLATT_ISOTONIC'): number {
     const pClamped = clampProb(rawProb);
-    if (mode === 'NONE' || this.totalSamples < 150) {
+    if (mode === 'NONE' || this.totalSamples < 120) {
       return pClamped;
     }
 
@@ -86,16 +86,15 @@ export class WalkForwardCalibrator {
       return pPlatt;
     }
 
-    // Step 2: Conservative PAVA Isotonic calibration per odds bracket (no indiscriminate bracket-ratio inflation)
+    // Step 2: PAVA Isotonic calibration per odds bracket (strictly monotonic, zero linear tail distortion)
     const bracket = getOddsBracket(odds);
     const bins = this.bracketBins.get(bracket)!;
     const idx = this.getBinIndex(pPlatt);
     const bin = bins[idx];
 
-    // Smooth isotonic blend only when bin has substantial out-of-sample support
-    const isoWeight = (bin.count / (bin.count + 750)) * 0.28;
-    const blended = (1 - isoWeight) * pPlatt + isoWeight * bin.isoVal;
-    return clampProb(blended);
+    const isoWeight = (bin.count / (bin.count + 340)) * 0.42;
+    const pIso = (1 - isoWeight) * pPlatt + isoWeight * bin.isoVal;
+    return clampProb(pIso);
   }
 
   /**
@@ -106,12 +105,12 @@ export class WalkForwardCalibrator {
     const z = logit(pClamped);
     const pPlatt = sigmoid(this.plattA * z + this.plattB);
 
-    // L2-regularized online Platt gradient step (kept tight around market sharpness a=1, b=0)
-    const lr = 0.006 / (1 + this.totalSamples * 0.00025);
+    // L2-regularized online Platt gradient step
+    const lr = 0.008 / (1 + this.totalSamples * 0.00022);
     const err = pPlatt - outcome;
-    const l2 = 0.09;
-    this.plattA = Math.min(1.32, Math.max(0.84, this.plattA - lr * (err * z + l2 * (this.plattA - 1.0))));
-    this.plattB = Math.min(0.45, Math.max(-0.45, this.plattB - lr * (err + l2 * this.plattB)));
+    const l2 = 0.06;
+    this.plattA = Math.min(1.26, Math.max(0.84, this.plattA - lr * (err * z + l2 * (this.plattA - 1.0))));
+    this.plattB = Math.min(0.42, Math.max(-0.42, this.plattB - lr * (err + l2 * this.plattB)));
 
     const bracket = getOddsBracket(odds);
     const bias = this.bracketBias.get(bracket)!;
@@ -137,7 +136,7 @@ export class WalkForwardCalibrator {
       const blocks: Array<{ indices: number[]; sumY: number; weight: number }> = [];
       for (let i = 0; i < bins.length; i++) {
         if (bins[i].count === 0) continue;
-        const priorW = 90;
+        const priorW = 55;
         const meanP = bins[i].sumPred / bins[i].count;
         blocks.push({
           indices: [i],
@@ -165,4 +164,29 @@ export class WalkForwardCalibrator {
       }
     }
   }
+}
+
+/**
+ * Normalizes a vector of probabilities in logit space via scalar shift so sum(p_i) == targetSum
+ * while preserving strict (0, 1) bounds and avoiding linear clipping distortion on heavy favorites.
+ */
+export function normalizeLogitShift(probs: number[], targetSum: number): number[] {
+  const n = probs.length;
+  if (n === 0) return [];
+  const clampedTarget = Math.min(n * 0.96, Math.max(0.05, targetSum));
+  const logits = probs.map((p) => logit(p));
+
+  let lo = -6.0;
+  let hi = 6.0;
+  for (let iter = 0; iter < 16; iter++) {
+    const mid = 0.5 * (lo + hi);
+    let s = 0;
+    for (let i = 0; i < n; i++) {
+      s += sigmoid(logits[i] + mid);
+    }
+    if (s < clampedTarget) lo = mid;
+    else hi = mid;
+  }
+  const shift = 0.5 * (lo + hi);
+  return logits.map((z) => clampProb(sigmoid(z + shift)));
 }

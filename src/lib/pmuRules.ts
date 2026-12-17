@@ -1058,3 +1058,26 @@ export function getRaceBettingStatus(
     minutesRemaining: minsRemaining,
   };
 }
+
+export function getTicketSignature(format: BetFormat, selection: number[]): string {
+  const ordered = PMU_RULES[format]?.ordered ?? false;
+  const arr = ordered ? [...selection] : [...selection].sort((a, b) => a - b);
+  return `${format}:${arr.join('-')}`;
+}
+
+export function getBetSelectionSignature(
+  raceKeyOrId: string | number | { raceKey?: string | null; raceId?: number | null },
+  format: BetFormat | string,
+  selection: number[],
+): string {
+  const ordered = PMU_RULES[format as BetFormat]?.ordered ?? false;
+  const nums = ordered ? [...selection] : [...selection].sort((a, b) => a - b);
+  let rk = '';
+  if (typeof raceKeyOrId === 'object' && raceKeyOrId !== null) {
+    rk = (raceKeyOrId.raceKey || '').trim().toUpperCase() || String(raceKeyOrId.raceId ?? '');
+  } else {
+    rk = String(raceKeyOrId ?? '').trim().toUpperCase();
+  }
+  return `${rk}|${format}|${nums.join('-')}`;
+}
+

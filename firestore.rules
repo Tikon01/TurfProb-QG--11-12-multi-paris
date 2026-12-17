@@ -59,7 +59,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'l2Lambda', 'learningRate', 'calibrationMode', 'kellyFraction',
           'minEvWin', 'minEvPlace', 'minEvExotic', 'maxStakePct', 'bankroll',
-          'enabledFormats', 'pmuPool', 'recommendationOpenness', 'minBetWinProb', 'multiBetMode',
+          'stakeScalePct', 'enabledFormats', 'recommendationOpenness', 'minBetWinProb', 'multiBetMode',
           'dutchingMaxRunners', 'champReduitMaxAssoc', 'minScenarioHitProb',
           'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
           'autoValidatePreStart', 'autoValidateLeadSeconds',
@@ -79,7 +79,8 @@ service cloud.firestore {
         && data.minEvPlace is number && data.minEvPlace >= -0.5 && data.minEvPlace <= 2
         && data.minEvExotic is number && data.minEvExotic >= -0.5 && data.minEvExotic <= 2
         && data.maxStakePct is number && data.maxStakePct > 0 && data.maxStakePct <= 0.5
-        && data.bankroll is number && data.bankroll >= 10 && data.bankroll <= 10000000
+        && data.bankroll is number && data.bankroll >= 50 && data.bankroll <= 10000000
+        && (!('stakeScalePct' in data) || (data.stakeScalePct is number && data.stakeScalePct >= 0 && data.stakeScalePct <= 100))
         && data.enabledFormats is list
         && data.enabledFormats.size() >= 1
         && data.enabledFormats.size() <= 14
@@ -89,7 +90,6 @@ service cloud.firestore {
           'COUPLE_ORDRE', 'DEUX_SUR_QUATRE', 'TRIO', 'TRIO_ORDRE',
           'TIERCE', 'QUARTE_PLUS', 'SUPER4', 'MULTI', 'PICK5', 'QUINTE'
         ])
-        && (!('pmuPool' in data) || data.pmuPool in ['OFFLINE', 'INTERNET'])
         && (!('recommendationOpenness' in data) || (data.recommendationOpenness is number && data.recommendationOpenness >= 0 && data.recommendationOpenness <= 100))
         && (!('minBetWinProb' in data) || (data.minBetWinProb is number && data.minBetWinProb >= 0 && data.minBetWinProb <= 0.75))
         && (!('multiBetMode' in data) || data.multiBetMode in ['CONSERVATIVE', 'BALANCED', 'AGGRESSIVE'])
@@ -123,7 +123,7 @@ service cloud.firestore {
           'raceStartTime', 'betFormat', 'selection', 'selectionLabel', 'stake', 'oddsAtBet',
           'modelProb', 'evExpected', 'kellyRecommended', 'isRecommended', 'autoPlaced',
           'status', 'winRank', 'payoutReturn', 'netProfit', 'frozenAt', 'betCreatedAt',
-          'createdAt', 'updatedAt'
+          'notifiedAt', 'outcomeReason', 'outcomeLesson', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string
         && isValidId(data.ownerId)
@@ -162,6 +162,9 @@ service cloud.firestore {
         && data.netProfit is number && data.netProfit >= -100000 && data.netProfit <= 10000000
         && data.frozenAt is string && data.frozenAt.size() <= 40
         && data.betCreatedAt is string && data.betCreatedAt.size() <= 40
+        && (!('notifiedAt' in data) || (data.notifiedAt is string && data.notifiedAt.size() <= 40))
+        && (!('outcomeReason' in data) || (data.outcomeReason is string && data.outcomeReason.size() <= 600))
+        && (!('outcomeLesson' in data) || (data.outcomeLesson is string && data.outcomeLesson.size() <= 600))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -210,7 +213,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'l2Lambda', 'learningRate', 'calibrationMode', 'kellyFraction',
             'minEvWin', 'minEvPlace', 'minEvExotic', 'maxStakePct', 'bankroll',
-            'enabledFormats', 'pmuPool', 'recommendationOpenness', 'minBetWinProb', 'multiBetMode',
+            'stakeScalePct', 'enabledFormats', 'pmuPool', 'recommendationOpenness', 'minBetWinProb', 'multiBetMode',
             'dutchingMaxRunners', 'champReduitMaxAssoc', 'minScenarioHitProb',
             'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
             'autoValidatePreStart', 'autoValidateLeadSeconds',
@@ -252,7 +255,8 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'raceId', 'raceStartTime', 'oddsAtBet', 'modelProb', 'evExpected',
             'kellyRecommended', 'isRecommended', 'frozenAt',
-            'status', 'winRank', 'payoutReturn', 'netProfit', 'updatedAt'
+            'status', 'winRank', 'payoutReturn', 'netProfit',
+            'notifiedAt', 'outcomeReason', 'outcomeLesson', 'updatedAt'
           ]);
 
         allow delete: if isValidId(userId) && isValidId(betId) && isOwner(userId);

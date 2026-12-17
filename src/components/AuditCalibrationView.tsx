@@ -329,7 +329,7 @@ export function AuditCalibrationView({ summary }: AuditCalibrationViewProps) {
               Coefficients régularisés L2 appris en Walk-Forward : Gagnant vs Placé
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              18 signaux distincts · Platt Gagnant (a={discRow.plattWin.a}, b={discRow.plattWin.b}) · Platt Placé (a=
+              24 signaux distincts · Platt Gagnant (a={discRow.plattWin.a}, b={discRow.plattWin.b}) · Platt Placé (a=
               {discRow.plattPlace.a}, b={discRow.plattPlace.b})
             </p>
           </div>

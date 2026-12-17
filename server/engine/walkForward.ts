@@ -13,12 +13,15 @@ import type {
   RaceDetail,
   RaceSummary,
   RunnerPrediction,
+  SimulationBet,
   TrackRecordSummary,
 } from '../../src/types/turf.ts';
 import type { LoadedDataset, RawRace } from './csvLoader.ts';
 import {
   clampProb,
   getOddsBracket,
+  logit,
+  normalizeLogitShift,
   ODDS_BRACKETS,
   sigmoid,
   WalkForwardCalibrator,
@@ -48,15 +51,16 @@ import {
 export const DISCIPLINES: Discipline[] = ['ATTELE', 'MONTE', 'PLAT', 'OBSTACLE'];
 
 export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
-  l2Lambda: 0.0045,
-  learningRate: 0.018,
+  l2Lambda: 0.02,
+  learningRate: 0.016,
   calibrationMode: 'PLATT_ISOTONIC',
   kellyFraction: 0.25,
   minEvWin: 0.08,
   minEvPlace: 0.06,
   minEvExotic: 0.14,
   maxStakePct: 0.03,
-  bankroll: 1000,
+  bankroll: 200,
+  stakeScalePct: 100,
   enabledFormats: [
     'SIMPLE_GAGNANT',
     'SIMPLE_PLACE',
@@ -100,88 +104,94 @@ function createInitialModel(discipline: Discipline): DisciplineModel {
   const winW = new Array<number>(NUM_FEATURES).fill(0);
   const placeW = new Array<number>(NUM_FEATURES).fill(0);
 
-  // Market log-odds anchor
-  winW[0] = 0.88;
-  placeW[0] = 0.72;
+  // Market log-odds anchor (Win uses win log-odds, Place uses Harville/Stern place log-odds)
+  winW[0] = 0.90;
+  placeW[0] = 0.94;
 
   // Drift & late smart-money steam
-  winW[1] = 0.22;
-  winW[2] = 0.28;
-  winW[3] = 0.20;
-  winW[4] = 0.15;
+  winW[1] = 0.14;
+  winW[2] = 0.20;
+  winW[3] = 0.16;
+  winW[4] = 0.10;
 
-  placeW[1] = 0.16;
-  placeW[2] = 0.19;
-  placeW[3] = 0.14;
-  placeW[4] = 0.10;
+  placeW[1] = 0.10;
+  placeW[2] = 0.14;
+  placeW[3] = 0.11;
+  placeW[4] = 0.08;
 
   // Musique & DAI risk (higher penalty on place reliability in trot)
-  winW[5] = 0.18;
-  winW[6] = 0.10;
-  winW[7] = discipline === 'ATTELE' || discipline === 'MONTE' ? -0.36 : -0.15;
+  winW[5] = 0.16;
+  winW[6] = 0.08;
+  winW[7] = discipline === 'ATTELE' || discipline === 'MONTE' ? -0.36 : -0.16;
 
-  placeW[5] = 0.25;
-  placeW[6] = 0.16;
-  placeW[7] = discipline === 'ATTELE' || discipline === 'MONTE' ? -0.55 : -0.22;
+  placeW[5] = 0.22;
+  placeW[6] = 0.14;
+  placeW[7] = discipline === 'ATTELE' || discipline === 'MONTE' ? -0.52 : -0.22;
 
   // Normalized chrono / reduction kilometrique proxy
-  winW[8] = 0.15;
-  placeW[8] = 0.17;
+  winW[8] = 0.10;
+  placeW[8] = 0.12;
 
   // Career win & place efficiency
   winW[9] = 0.14;
-  winW[10] = 0.06;
-  placeW[9] = 0.06;
-  placeW[10] = 0.21;
+  winW[10] = 0.05;
+  placeW[9] = 0.05;
+  placeW[10] = 0.18;
 
   // Shoeing & Blinkers changes
   winW[11] = discipline === 'ATTELE' || discipline === 'MONTE' ? 0.18 : 0.02;
-  winW[12] = discipline === 'PLAT' || discipline === 'OBSTACLE' ? 0.15 : 0.06;
+  winW[12] = discipline === 'PLAT' || discipline === 'OBSTACLE' ? 0.14 : 0.05;
   placeW[11] = discipline === 'ATTELE' || discipline === 'MONTE' ? 0.15 : 0.02;
-  placeW[12] = discipline === 'PLAT' || discipline === 'OBSTACLE' ? 0.12 : 0.05;
+  placeW[12] = discipline === 'PLAT' || discipline === 'OBSTACLE' ? 0.11 : 0.04;
 
   // Jockey x Trainer x Hippodrome synergy
-  winW[13] = 0.16;
-  placeW[13] = 0.14;
+  winW[13] = 0.15;
+  placeW[13] = 0.13;
 
   // Post / handicap & freshness
   winW[14] = 0.10;
   winW[15] = 0.06;
   placeW[14] = 0.08;
-  placeW[15] = 0.08;
+  placeW[15] = 0.07;
 
   // Interactions: Steam x Equipment & JxTxH x Chrono
-  winW[16] = 0.14;
-  winW[17] = 0.12;
-  placeW[16] = 0.11;
-  placeW[17] = 0.10;
+  winW[16] = 0.13;
+  winW[17] = 0.11;
+  placeW[16] = 0.10;
+  placeW[17] = 0.09;
 
   // Fused live intelligence + class-vs-odds separation
-  winW[18] = 0.28;   // internetDivergence (e-PMU vs Official arbitrage + grossePrise)
-  winW[19] = 0.20;   // trainerIntent (avisEntraineur + supplement + driverChange)
-  winW[20] = 0.14;   // recentYearShare
-  winW[21] = 0.12;   // fieldFormRankDiff
+  winW[18] = 0.26;   // internetDivergence (e-PMU vs Official arbitrage + grossePrise)
+  winW[19] = 0.19;   // trainerIntent (avisEntraineur + supplement + driverChange)
+  winW[20] = 0.13;   // recentYearShare
+  winW[21] = 0.08;   // fieldFormRankDiff
 
-  placeW[18] = 0.22;
-  placeW[19] = 0.18;
-  placeW[20] = 0.13;
-  placeW[21] = 0.15;
+  placeW[18] = 0.20;
+  placeW[19] = 0.16;
+  placeW[20] = 0.12;
+  placeW[21] = 0.08;
+
+  // Error-learning memory & recent consistency
+  winW[22] = 0.16;   // horseResidualEdge
+  winW[23] = 0.14;   // consistencyScore
+  placeW[22] = 0.18;
+  placeW[23] = 0.20;
 
   return {
     winW,
     placeW,
     winVel: new Array<number>(NUM_FEATURES).fill(0),
     placeVel: new Array<number>(NUM_FEATURES).fill(0),
-    placeBias: -0.95,
+    placeBias: 0.0,
     winCal: new WalkForwardCalibrator(-5.5, 1.4),
     placeCal: new WalkForwardCalibrator(-4.0, 2.6),
     updates: 0,
   };
 }
 
-function dot(w: number[], x: number[]): number {
+function dot(w: number[], x: number[], startIdx = 0): number {
   let s = 0;
-  for (let i = 0; i < w.length; i++) s += w[i] * x[i];
+  for (let i = startIdx; i < w.length; i++) s += w[i] * x[i];
   return s;
 }
 
@@ -290,10 +300,12 @@ export function runWalkForwardEngine(
   config: EngineConfig,
   previousLogs: CalibrationLogEntry[] = [],
   runNote = 'Calibration Walk-Forward complète (L2 + Platt + Isotonique)',
+  simulationFeedback: SimulationBet[] = [],
 ): WalkForwardEngineResult {
   const t0 = performance.now();
   const featureState = createFeatureState();
   const adaptivePolicy = new AdaptiveBettingPolicy();
+  let liveAdaptivePolicy: AdaptiveBettingPolicy | null = null;
 
   const models: Record<Discipline, DisciplineModel> = {
     ATTELE: createInitialModel('ATTELE'),
@@ -471,17 +483,21 @@ export function runWalkForwardEngine(
     fState: FeatureState,
     mMap: Record<Discipline, DisciplineModel>,
     activeCfg: EngineConfig = config,
+    policyOverride?: AdaptiveBettingPolicy,
   ) => {
     const model = mMap[race.discipline];
     const { featureVectors, marketWinProbs, signals, speedProxies } = extractRaceFeatures(race, fState);
     const marketPlaceProbs = computeMarketPlaceProbs(marketWinProbs, race.runnersCount);
+    const placeMarketLogits = marketPlaceProbs.map((p) => logit(clampProb(p)));
     const kPlaces = race.runnersCount <= 7 ? 2 : 3;
 
     const winLogits = featureVectors.map((x) => dot(model.winW, x));
     const rawWinProbs = softmax(winLogits);
 
-    const rawPlaceProbsUnnorm = featureVectors.map((x) => clampProb(sigmoid(model.placeBias + dot(model.placeW, x))));
-    const rawPlaceProbs = normalizeToSum(rawPlaceProbsUnnorm, kPlaces);
+    const rawPlaceProbsUnnorm = featureVectors.map((x, i) =>
+      clampProb(sigmoid(model.placeBias + model.placeW[0] * placeMarketLogits[i] + dot(model.placeW, x, 1))),
+    );
+    const rawPlaceProbs = normalizeLogitShift(rawPlaceProbsUnnorm, kPlaces);
 
     const calWinUnnorm = rawWinProbs.map((p, i) =>
       model.winCal.calibrate(p, race.runners[i].currentOdds, activeCfg.calibrationMode),
@@ -491,7 +507,7 @@ export function runWalkForwardEngine(
     const calPlaceUnnorm = rawPlaceProbs.map((p, i) =>
       model.placeCal.calibrate(p, race.runners[i].currentOdds, activeCfg.calibrationMode),
     );
-    const calPlaceProbs = normalizeToSum(calPlaceUnnorm, kPlaces);
+    const calPlaceProbs = normalizeLogitShift(calPlaceUnnorm, kPlaces);
 
     const runnersPred: RunnerPrediction[] = race.runners.map((r, i) => {
       const estPlaceOdds = estimatePmuPlaceOdds(marketPlaceProbs[i], r.currentOdds, race.runnersCount);
@@ -566,6 +582,7 @@ export function runWalkForwardEngine(
       runners: runnersPred,
     });
 
+    const activePolicy = policyOverride ?? (!race.isFinished && liveAdaptivePolicy ? liveAdaptivePolicy : adaptivePolicy);
     const calTickets = buildMultiBetTickets(
       runnersPred,
       race.officialOrder,
@@ -575,7 +592,8 @@ export function runWalkForwardEngine(
       true,
       race.isEventRace,
       race.discipline,
-      adaptivePolicy,
+      activePolicy,
+      readability.readabilityScore,
     );
 
     let topWinIdx = 0;
@@ -601,6 +619,7 @@ export function runWalkForwardEngine(
 
     return {
       featureVectors,
+      placeMarketLogits,
       speedProxies,
       rawWinProbs,
       rawPlaceProbs,
@@ -644,10 +663,14 @@ export function runWalkForwardEngine(
     const dayGradUpdates: Array<{
       race: RawRace;
       feats: number[][];
+      placeMarketLogits: number[];
       rawWin: number[];
       rawPlace: number[];
+      calWin: number[];
+      calPlace: number[];
       speedProxies: number[];
       runnersPred: RunnerPrediction[];
+      readabilityScore: number;
     }> = [];
 
     let dayNetProfit = 0;
@@ -656,6 +679,7 @@ export function runWalkForwardEngine(
       const scored = scoreRaceInternal(race, featureState, models);
       const {
         featureVectors,
+        placeMarketLogits,
         speedProxies,
         rawWinProbs,
         rawPlaceProbs,
@@ -685,6 +709,8 @@ export function runWalkForwardEngine(
               false,
               race.isEventRace,
               race.discipline,
+              undefined,
+              readabilityScore,
             )
           : [];
 
@@ -913,10 +939,14 @@ export function runWalkForwardEngine(
       dayGradUpdates.push({
         race,
         feats: featureVectors,
+        placeMarketLogits,
         rawWin: rawWinProbs,
         rawPlace: rawPlaceProbs,
+        calWin: calWinProbs,
+        calPlace: calPlaceProbs,
         speedProxies,
         runnersPred,
+        readabilityScore,
       });
     }
 
@@ -932,11 +962,11 @@ export function runWalkForwardEngine(
     // STRICT WALK-FORWARD UPDATE AFTER DAY J COMPLETES (Momentum + Market-Prior L2 + Adaptive ROI Feedback)
     const touchedDisciplines = new Set<Discipline>();
     const beta = 0.65;
-    const WIN_MARKET_PRIOR = 0.94;
-    const PLACE_MARKET_PRIOR = 0.80;
+    const WIN_MARKET_PRIOR = 0.96;
+    const PLACE_MARKET_PRIOR = 0.96;
     for (const item of dayGradUpdates) {
-      const { race, feats, rawWin, rawPlace, speedProxies, runnersPred } = item;
-      updateFeatureStateAfterRace(race, speedProxies, featureState);
+      const { race, feats, placeMarketLogits, rawWin, rawPlace, calWin, calPlace, speedProxies, runnersPred, readabilityScore } = item;
+      updateFeatureStateAfterRace(race, speedProxies, featureState, calWin, calPlace);
 
       if (!race.isFinished || race.officialOrder.length === 0) continue;
 
@@ -947,7 +977,7 @@ export function runWalkForwardEngine(
       const placeSet = new Set(race.officialOrder.slice(0, kPlaces));
 
       const stepWin = config.learningRate / (1 + model.updates * 0.00055);
-      const stepPlace = (config.learningRate * 0.85) / (1 + model.updates * 0.00055);
+      const stepPlace = (config.learningRate * 1.05) / (1 + model.updates * 0.00050);
       const l2 = config.l2Lambda;
 
       const gradWin = new Array<number>(NUM_FEATURES).fill(0);
@@ -967,7 +997,8 @@ export function runWalkForwardEngine(
         for (let k = 0; k < NUM_FEATURES; k++) {
           if (Math.abs(x[k]) > 1e-6) featurePresent[k] = true;
           gradWin[k] += errWin * x[k];
-          gradPlace[k] += errPlace * x[k];
+          const xPlace = k === 0 ? placeMarketLogits[i] : x[k];
+          gradPlace[k] += errPlace * xPlace;
         }
         gradPlaceBias += errPlace;
 
@@ -980,8 +1011,9 @@ export function runWalkForwardEngine(
         // Keep sparse live-only PMU intelligence priors (18..20) intact on CSV races where those fields do not exist
         if ((k === 18 || k === 19 || k === 20) && !featurePresent[k]) continue;
 
-        const gW = gradWin[k] + l2 * (k === 0 ? model.winW[k] - WIN_MARKET_PRIOR : model.winW[k]);
-        const gP = gradPlace[k] * invN * 3.0 + l2 * (k === 0 ? model.placeW[k] - PLACE_MARKET_PRIOR : model.placeW[k]);
+        const auxL2 = k === 0 ? l2 : l2 * 1.35;
+        const gW = gradWin[k] + auxL2 * (k === 0 ? model.winW[k] - WIN_MARKET_PRIOR : model.winW[k]);
+        const gP = gradPlace[k] * invN * 4.5 + auxL2 * (k === 0 ? model.placeW[k] - PLACE_MARKET_PRIOR : model.placeW[k]);
         model.winVel[k] = beta * model.winVel[k] + (1 - beta) * gW;
         model.placeVel[k] = beta * model.placeVel[k] + (1 - beta) * gP;
 
@@ -989,14 +1021,14 @@ export function runWalkForwardEngine(
         model.placeW[k] -= stepPlace * model.placeVel[k];
 
         if (k === 0) {
-          model.winW[k] = Math.min(1.40, Math.max(0.72, model.winW[k]));
-          model.placeW[k] = Math.min(1.30, Math.max(0.58, model.placeW[k]));
+          model.winW[k] = Math.min(1.35, Math.max(0.86, model.winW[k]));
+          model.placeW[k] = Math.min(1.28, Math.max(0.84, model.placeW[k]));
         } else {
-          model.winW[k] = Math.min(1.5, Math.max(-1.5, model.winW[k]));
-          model.placeW[k] = Math.min(1.5, Math.max(-1.5, model.placeW[k]));
+          model.winW[k] = Math.min(1.2, Math.max(-1.2, model.winW[k]));
+          model.placeW[k] = Math.min(1.2, Math.max(-1.2, model.placeW[k]));
         }
       }
-      model.placeBias = Math.min(0.4, Math.max(-2.2, model.placeBias - stepPlace * gradPlaceBias * invN));
+      model.placeBias = Math.min(0.35, Math.max(-0.45, model.placeBias - stepPlace * gradPlaceBias * invN));
       model.updates++;
 
       // Closed-loop walk-forward ROI learning: observe candidate calibrated ticket outcomes strictly after Day J completes
@@ -1009,6 +1041,8 @@ export function runWalkForwardEngine(
         true,
         race.isEventRace,
         race.discipline,
+        undefined,
+        readabilityScore,
       );
       for (const st of shadowCandidates) {
         const refOdds =
@@ -1024,6 +1058,29 @@ export function runWalkForwardEngine(
     for (const d of touchedDisciplines) {
       models[d].winCal.refitIsotonicPava();
       models[d].placeCal.refitIsotonicPava();
+    }
+  }
+
+  // Build live adaptive policy by cloning historical adaptivePolicy + ingesting settled real simulator bets
+  liveAdaptivePolicy = adaptivePolicy.clone();
+  if (simulationFeedback && simulationFeedback.length > 0) {
+    for (const sb of simulationFeedback) {
+      if (sb.status !== 'WON' && sb.status !== 'LOST') continue;
+      const race = rawRaceById.get(sb.raceId);
+      if (!race) continue;
+      const refOdds =
+        sb.betFormat === 'SIMPLE_GAGNANT' || sb.betFormat === 'SIMPLE_PLACE'
+          ? (race.runners.find((x) => x.numPmu === sb.selection[0])?.currentOdds ?? sb.oddsAtBet)
+          : null;
+      const effStake = Math.min(18, sb.stake) * 1.1;
+      const effReturn = sb.stake > 0 ? (sb.payoutReturn / sb.stake) * effStake : 0;
+      liveAdaptivePolicy.observeTicket(
+        race.discipline,
+        sb.betFormat,
+        refOdds,
+        effStake,
+        effReturn,
+      );
     }
   }
 

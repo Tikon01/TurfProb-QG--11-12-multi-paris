@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { writeJsonAtomic } from './fsAtomic.ts';
 
 export interface StoredAuthAccount {
   username: string;
@@ -122,12 +123,11 @@ function loadClaimedAccounts(): StoredAuthAccount[] {
 }
 
 function saveClaimedAccounts(accounts: StoredAuthAccount[]): void {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   const payload: AuthStoreFile = {
     version: 1,
     accounts,
   };
-  fs.writeFileSync(AUTH_USERS_PATH, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+  writeJsonAtomic(AUTH_USERS_PATH, payload, true);
 }
 
 export function validateTwoAccountsInput(

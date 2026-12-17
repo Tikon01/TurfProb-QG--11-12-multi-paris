@@ -39,6 +39,14 @@ function getOpennessRatio(config: EngineConfig): number {
   return Math.max(0, Math.min(100, raw)) / 100;
 }
 
+export function getStakeScaleMultiplier(config: EngineConfig): number {
+  const raw =
+    typeof config.stakeScalePct === 'number' && Number.isFinite(config.stakeScalePct)
+      ? config.stakeScalePct
+      : 100;
+  return Math.max(0, Math.min(100, raw)) / 100;
+}
+
 export class AdaptiveBettingPolicy {
   private readonly discFormat = new Map<string, RoiPocketStat>();
   private readonly discBracketFormat = new Map<string, RoiPocketStat>();
@@ -53,6 +61,14 @@ export class AdaptiveBettingPolicy {
     cur.stake += stake;
     cur.ret += ret;
     cur.count += 1;
+  }
+
+  public clone(): AdaptiveBettingPolicy {
+    const copy = new AdaptiveBettingPolicy();
+    for (const [k, v] of this.discFormat.entries()) copy.discFormat.set(k, { ...v });
+    for (const [k, v] of this.discBracketFormat.entries()) copy.discBracketFormat.set(k, { ...v });
+    for (const [k, v] of this.bracketFormat.entries()) copy.bracketFormat.set(k, { ...v });
+    return copy;
   }
 
   public decayDay(factor = 0.996): void {
@@ -104,10 +120,10 @@ export class AdaptiveBettingPolicy {
     if (worstRoi >= -0.005) {
       return { evPenalty: 0, stakeScale: 1, posteriorRoi: worstRoi };
     }
-    const evPenalty = Math.min(0.28, -worstRoi * 1.85) * (1 - 0.65 * openness);
-    const freezeCutoff = -0.048 - 0.095 * openness;
-    const minScaleFloor = openness >= 0.25 ? openness * 0.42 : 0;
-    const rawScale = 1 + worstRoi * (7.5 - 3.2 * openness);
+    const evPenalty = Math.min(0.22, -worstRoi * 1.55) * (1 - 0.82 * openness);
+    const freezeCutoff = -0.048 - 0.11 * openness;
+    const minScaleFloor = openness >= 0.25 ? openness * 0.50 : 0;
+    const rawScale = 1 + worstRoi * (7.5 - 3.6 * openness);
     const stakeScale =
       worstRoi <= freezeCutoff
         ? minScaleFloor
@@ -185,22 +201,28 @@ export function computeFractionalKellyStake(
   const spec = FORMAT_SPECS[format];
   const ev = modelProb * estOdds - 1;
   const kellyRaw = estOdds > 1.02 ? ev / (estOdds - 1) : 0;
-  const varianceCap = Math.min(spec.maxBankrollPct, config.maxStakePct);
+  const userScale = getStakeScaleMultiplier(config);
+  const smallBankrollMult = config.bankroll <= 350 ? 2.5 : config.bankroll <= 600 ? 1.5 : 1;
+  const maxPctForBk = config.bankroll <= 350
+    ? Math.max(config.maxStakePct, Math.min(0.06, config.maxStakePct * 1.8))
+    : config.maxStakePct;
+  const varianceCap = Number(Math.min(0.08, Math.min(spec.maxBankrollPct * smallBankrollMult, maxPctForBk)).toFixed(4));
 
-  if (ev <= 0 || kellyRaw <= 0 || stakeScale <= 0) {
+  if (ev <= 0 || kellyRaw <= 0 || stakeScale <= 0 || userScale <= 0) {
     return { ev, kellyRaw: 0, stake: 0, varianceCap };
   }
 
-  const appliedFraction = Math.min(varianceCap, config.kellyFraction * spec.varianceFactor * kellyRaw * stakeScale);
+  const appliedFraction = Math.min(varianceCap, config.kellyFraction * spec.varianceFactor * kellyRaw * stakeScale) * userScale;
   const rawStake = config.bankroll * appliedFraction;
   if (rawStake < spec.minStakeEur) {
     const openness = getOpennessRatio(config);
+    const effectiveScale = stakeScale * userScale;
     // Strict baseline: 2 sur 4 near-threshold rounding
-    if (format === 'DEUX_SUR_QUATRE' && stakeScale >= 0.7 && rawStake >= 1.45 && kellyRaw >= 0.015) {
+    if (format === 'DEUX_SUR_QUATRE' && effectiveScale >= 0.55 && rawStake >= 1.35 && kellyRaw >= 0.015) {
       return { ev, kellyRaw, stake: spec.minStakeEur, varianceCap };
     }
-    // PMU base-stake rounding when openness >= 25%: account for inverse odds scaling on exotic Kelly fractions
-    if (openness >= 0.25) {
+    // PMU base-stake rounding when openness >= 25%: account for inverse odds scaling on small bankrolls & exotic Kelly fractions
+    if (openness >= 0.25 && effectiveScale >= 0.20) {
       const isSimple = format === 'SIMPLE_GAGNANT' || format === 'SIMPLE_PLACE';
       const isExotic =
         format === 'COUPLE_GAGNANT' ||
@@ -211,19 +233,18 @@ export function computeFractionalKellyStake(
         format === 'PICK5' ||
         format === 'QUINTE';
       if (isSimple) {
-        const minRatio = lerp(0.75, 0.40, openness);
-        const minKelly = lerp(0.015, 0.007, openness);
-        if (stakeScale >= 0.25 && rawStake >= spec.minStakeEur * minRatio && kellyRaw >= minKelly) {
+        const minRatio = lerp(0.65, 0.28, openness);
+        const minKelly = lerp(0.013, 0.006, openness);
+        if (rawStake >= spec.minStakeEur * minRatio && kellyRaw >= minKelly) {
           return { ev, kellyRaw, stake: spec.minStakeEur, varianceCap };
         }
       } else if (isExotic) {
         // Exotic odds (10-45+) yield smaller raw Kelly ratios ev/(odds-1) even at +15..25% EV
-        const minRatio = lerp(0.55, 0.08, openness);
-        const minKelly = lerp(0.0075, 0.0018, openness);
+        const minRatio = lerp(0.45, 0.06, openness);
+        const minKelly = lerp(0.007, 0.0018, openness);
         const minExoticEv = lerp(0.10, 0.04, openness);
         if (
           ev >= minExoticEv &&
-          stakeScale >= 0.25 &&
           rawStake >= spec.minStakeEur * minRatio &&
           kellyRaw >= minKelly
         ) {
@@ -248,6 +269,40 @@ export function checkTicketHit(
   return checkPmuTicketHit(format, selection, officialOrder, runnersCount, isEventRace);
 }
 
+function elasticMinEv(strictEv: number, balancedEv: number, openEv: number, openness: number): number {
+  const t = Math.max(0, Math.min(1, openness));
+  if (t <= 0.5) return lerp(strictEv, balancedEv, t * 2);
+  return lerp(balancedEv, openEv, (t - 0.5) * 2);
+}
+
+function shrinkEdgeProb(
+  calProb: number,
+  mktProb: number,
+  readabilityScore: number,
+  discipline?: Discipline,
+  consistencyScore = 0,
+  isSteamer = false,
+  musiqueScore = 0.35,
+  openness = 0.5,
+): number {
+  const ratio = calProb / Math.max(0.008, mktProb);
+  // Base shrinkage toward market respects openness: strong protection at Strict/Balanced, genuine edge unlock at Open
+  let alpha =
+    readabilityScore < 45
+      ? lerp(0.22, 0.05, openness)
+      : readabilityScore < 58
+        ? lerp(0.15, 0.03, openness)
+        : lerp(0.09, 0.015, openness);
+  if (discipline === 'PLAT') alpha += lerp(0.055, 0.015, openness);
+  if (ratio > 1.75) alpha += Math.min(0.16, (ratio - 1.75) * 0.10) * lerp(1.0, 0.40, openness);
+  // Form-less steamer trap guard: public steam without recent form stays damped at all openness levels
+  if (isSteamer && musiqueScore < 0.24 && consistencyScore < -0.15) {
+    alpha += 0.22;
+  }
+  alpha = Math.min(0.55, Math.max(0.015, alpha));
+  return (1 - alpha) * calProb + alpha * mktProb;
+}
+
 export function buildMultiBetTickets(
   runners: RunnerPrediction[],
   officialOrder: number[],
@@ -258,10 +313,13 @@ export function buildMultiBetTickets(
   isEventRace = false,
   discipline?: Discipline,
   adaptivePolicy?: AdaptiveBettingPolicy,
+  readabilityScore = 55,
 ): RecommendedTicket[] {
   const n = runners.length;
   const effectiveRunnersCount = runnersCount > 0 ? Math.min(runnersCount, n) : n;
   if (effectiveRunnersCount < 2) return [];
+  const userStakeScale = getStakeScaleMultiplier(config);
+  if (userStakeScale <= 0) return [];
 
   const openness = getOpennessRatio(config);
   const userMinBetProb = Math.max(
@@ -275,14 +333,43 @@ export function buildMultiBetTickets(
   );
 
   const runnerNumbers = runners.map((r) => r.numPmu);
-  const winProbs = runners.map((r) => (useCalibrated ? r.winProb : r.rawWinProb));
-  const rawPlace = runners.map((r) => (useCalibrated ? r.placeProb : r.rawPlaceProb));
+  const mktWin = runners.map((r) => r.marketWinProb);
+  const mktPlace = runners.map((r) => r.marketPlaceProb);
+  const mktPlaceSum = mktPlace.reduce((s, p) => s + p, 0) || 1;
+  const mktPlaceStrengths = mktPlace.map((p) => p / mktPlaceSum);
+
+  const winProbs = runners.map((r) => {
+    const baseP = useCalibrated ? r.winProb : r.rawWinProb;
+    if (!useCalibrated) return baseP;
+    const isStm = r.signals.marketTag === 'STEAMER' || r.signals.marketTag === 'STEAMER_TARDIF';
+    return shrinkEdgeProb(
+      baseP,
+      r.marketWinProb,
+      readabilityScore,
+      discipline,
+      r.signals.consistencyScore ?? 0,
+      isStm,
+      r.signals.musiqueScore,
+      openness,
+    );
+  });
+  const rawPlace = runners.map((r) => {
+    const baseP = useCalibrated ? r.placeProb : r.rawPlaceProb;
+    if (!useCalibrated) return baseP;
+    const isStm = r.signals.marketTag === 'STEAMER' || r.signals.marketTag === 'STEAMER_TARDIF';
+    return shrinkEdgeProb(
+      baseP,
+      r.marketPlaceProb,
+      readabilityScore,
+      discipline,
+      r.signals.consistencyScore ?? 0,
+      isStm,
+      r.signals.musiqueScore,
+      openness,
+    );
+  });
   const sumPlace = rawPlace.reduce((s, v) => s + v, 0) || 1;
   const placeStrengths = rawPlace.map((p) => p / sumPlace);
-
-  const mktWin = runners.map((r) => r.marketWinProb);
-  const mktPlaceSum = runners.reduce((s, r) => s + r.marketPlaceProb, 0) || 1;
-  const mktPlaceStrengths = runners.map((r) => r.marketPlaceProb / mktPlaceSum);
 
   const enabled = new Set(config.enabledFormats);
   const tickets: RecommendedTicket[] = [];
@@ -292,6 +379,15 @@ export function buildMultiBetTickets(
     idxs.length === 0
       ? 50
       : idxs.reduce((s, idx) => s + consensusOf(runners[idx]), 0) / idxs.length;
+
+  let simpleRaceStakeUsed = 0;
+  const maxSimpleRaceStake = Math.max(
+    4,
+    config.bankroll *
+      Math.min(0.075, (config.maxStakePct || 0.03) * (config.bankroll <= 350 ? 2.2 : 1.65)) *
+      userStakeScale,
+  );
+  const selectedWinRunnerNums = new Set<number>();
 
   const addTicket = (
     format: BetFormat,
@@ -372,12 +468,12 @@ export function buildMultiBetTickets(
     return true;
   };
 
-  // 1. SIMPLE GAGNANT — unlock solid zone (2.3–3.2) & smooth EV floor via openness
+  // 1. SIMPLE GAGNANT — unlock solid zone (2.0–3.2) & trap guards
   if (enabled.has('SIMPLE_GAGNANT') && effectiveRunnersCount >= FORMAT_SPECS.SIMPLE_GAGNANT.minRunners) {
-    const minOddsWin = lerp(3.0, 2.3, openness);
-    const maxOddsWin = lerp(20.0, 26.0, openness);
-    const strictGateOdds = lerp(3.2, 2.6, openness);
-    const minProbWin = Math.max(lerp(0.055, 0.042, openness), userMinBetProb);
+    const minOddsWin = lerp(3.1, 2.0, openness);
+    const maxOddsWin = lerp(19.0, 26.0, openness);
+    const strictGateOdds = lerp(3.4, 2.2, openness);
+    const minProbWin = Math.max(lerp(0.060, 0.042, openness), userMinBetProb);
     const maxWinPerRace = openness >= 0.72 ? 2 : 1;
 
     const candidates: Array<{ idx: number; score: number; baseReqEv: number }> = [];
@@ -385,15 +481,27 @@ export function buildMultiBetTickets(
       const r = runners[i];
       if (r.currentOdds < minOddsWin || r.currentOdds > maxOddsWin) continue;
       if (r.signals.trainerAdvice === 'NEGATIF' && openness < 0.85) continue;
-      if (r.signals.daiRisk > lerp(0.36, 0.42, openness)) continue;
-      if (r.signals.driftTotal <= -0.32 && r.signals.lateSteam <= 0 && openness < 0.75) continue;
+      if (r.signals.daiRisk > lerp(0.32, 0.40, openness)) continue;
+      if (r.signals.driftTotal <= -0.30 && r.signals.lateSteam <= 0 && openness < 0.75) continue;
 
       const ev = winProbs[i] * r.currentOdds - 1;
       const consensus = consensusOf(r);
+      const consistency = r.signals.consistencyScore ?? 0;
+      const isFormlessSteamer =
+        (r.signals.marketTag === 'STEAMER' || r.signals.marketTag === 'STEAMER_TARDIF') &&
+        r.signals.musiqueScore < 0.22 &&
+        consistency < -0.15;
+      if (isFormlessSteamer && consensus < 56) continue;
+
       const steamSignal = r.signals.lateSteam + r.signals.finalSteam >= 0.16 || Boolean(r.signals.grossePrise);
       if (r.currentOdds < strictGateOdds) {
-        const subEvFloor = Math.max(config.minEvWin + lerp(0.18, 0.02, openness), lerp(0.28, 0.08, openness));
-        const solidSubAllowed = openness >= 0.35 && ev >= subEvFloor && consensus >= 55 && r.signals.daiRisk <= 0.25;
+        const subEvFloor = elasticMinEv(
+          Math.max(config.minEvWin + 0.14, 0.22),
+          config.minEvWin,
+          Math.min(config.minEvWin, 0.04),
+          openness,
+        );
+        const solidSubAllowed = openness >= 0.35 && ev >= subEvFloor && consensus >= lerp(55, 45, openness) && r.signals.daiRisk <= 0.26;
         if (!(ev >= subEvFloor && steamSignal) && !solidSubAllowed) {
           continue;
         }
@@ -407,12 +515,12 @@ export function buildMultiBetTickets(
         r.currentOdds < 6.0
           ? Math.max(config.minEvWin + 0.05, 0.14)
           : Math.max(config.minEvWin + 0.03, 0.11);
-      const baseReqEv = lerp(strictReqEv, config.minEvWin, openness);
-      const requiredEv = baseReqEv + adj.evPenalty;
+      const baseReqEv = elasticMinEv(strictReqEv, config.minEvWin, Math.min(config.minEvWin, 0.035), openness);
+      const requiredEv = baseReqEv + adj.evPenalty + (isFormlessSteamer ? 0.06 : 0);
       if (ev >= requiredEv && winProbs[i] >= minProbWin) {
         const consensusBoost = 0.72 + 0.006 * consensus;
         const score = (ev * consensusBoost) / Math.sqrt(Math.max(2, r.currentOdds));
-        candidates.push({ idx: i, score, baseReqEv });
+        candidates.push({ idx: i, score, baseReqEv: requiredEv - adj.evPenalty });
       }
     }
     candidates.sort((a, b) => b.score - a.score);
@@ -420,6 +528,7 @@ export function buildMultiBetTickets(
     for (let c = 0; c < candidates.length && added < maxWinPerRace; c++) {
       const cand = candidates[c];
       const req = c === 0 ? cand.baseReqEv : cand.baseReqEv + 0.03;
+      const beforeLen = tickets.length;
       if (
         addTicket(
           'SIMPLE_GAGNANT',
@@ -432,18 +541,22 @@ export function buildMultiBetTickets(
         )
       ) {
         added++;
+        if (tickets.length > beforeLen) {
+          simpleRaceStakeUsed += tickets[tickets.length - 1].recommendedStake;
+          selectedWinRunnerNums.add(runners[cand.idx].numPmu);
+        }
       }
     }
   }
 
-  // 2. SIMPLE PLACE — unlock 2.1–3.0 solid bases & allow 2 complementary placed horses when openness >= 35%
+  // 2. SIMPLE PLACE — reliable podium selection with form-trap, DAI, and race concentration guards
   if (enabled.has('SIMPLE_PLACE') && effectiveRunnersCount >= FORMAT_SPECS.SIMPLE_PLACE.minRunners) {
-    const minOddsPlace = lerp(3.0, 2.1, openness);
-    const maxOddsPlace = lerp(16.5, 22.0, openness);
-    const minEstPlaceOdds = lerp(1.50, 1.35, openness);
-    const maxDaiPlace = lerp(0.29, 0.35, openness);
-    const minProbPlace = Math.max(lerp(0.25, 0.20, openness), userMinBetProb);
-    const maxPlacePerRace = openness >= 0.35 ? 2 : 1;
+    const minOddsPlace = lerp(3.0, 1.9, openness);
+    const maxOddsPlace = lerp(14.5, 22.0, openness);
+    const minEstPlaceOdds = lerp(1.52, 1.30, openness);
+    const maxDaiPlace = lerp(0.26, 0.34, openness);
+    const minProbPlace = Math.max(lerp(0.26, 0.19, openness), userMinBetProb);
+    const maxPlacePerRace = openness >= 0.40 ? 2 : 1;
 
     const candidates: Array<{ idx: number; score: number; baseReqEv: number }> = [];
     for (let i = 0; i < n; i++) {
@@ -453,12 +566,25 @@ export function buildMultiBetTickets(
       if (r.signals.trainerAdvice === 'NEGATIF' && openness < 0.85) continue;
 
       const consensus = consensusOf(r);
+      const consistency = r.signals.consistencyScore ?? 0;
       const ev = rawPlace[i] * r.estPlaceOdds - 1;
-      if (r.signals.marketTag === 'DRIFTER' && !(openness >= 0.75 && ev >= config.minEvPlace + 0.08)) {
+      if (r.signals.marketTag === 'DRIFTER' && !(openness >= 0.75 && ev >= config.minEvPlace + 0.05)) {
         continue;
       }
-      // Guardrail on sub-3.0 solid odds zone
-      if (r.currentOdds < 3.0 && !(rawPlace[i] >= 0.44 && r.signals.daiRisk <= 0.25 && consensus >= 50)) {
+      // Form-less steamer trap guard & longshot place guard
+      if (
+        (r.signals.marketTag === 'STEAMER' || r.signals.marketTag === 'STEAMER_TARDIF') &&
+        r.signals.musiqueScore < 0.22 &&
+        consistency < -0.15 &&
+        consensus < 55
+      ) {
+        continue;
+      }
+      if (r.currentOdds >= 10.0 && (r.signals.musiqueScore < lerp(0.24, 0.18, openness) || consistency < lerp(-0.20, -0.32, openness) || consensus < lerp(46, 38, openness))) {
+        continue;
+      }
+      // Guardrail on sub-3.0 solid odds zone (prevent < 3.0 place overconfidence traps)
+      if (r.currentOdds < 3.0 && !(rawPlace[i] >= lerp(0.48, 0.41, openness) && r.signals.daiRisk <= 0.24 && consensus >= lerp(52, 44, openness))) {
         continue;
       }
 
@@ -472,7 +598,10 @@ export function buildMultiBetTickets(
           : r.currentOdds < 12.0
             ? Math.max(config.minEvPlace + 0.04, 0.105)
             : Math.max(config.minEvPlace + 0.03, 0.095);
-      const baseReqEv = lerp(strictReqEv, config.minEvPlace, openness);
+      const sameRunnerAlreadyBacked = selectedWinRunnerNums.has(r.numPmu);
+      const baseReqEv =
+        elasticMinEv(strictReqEv, config.minEvPlace, Math.min(config.minEvPlace, 0.025), openness) +
+        (sameRunnerAlreadyBacked ? lerp(0.035, 0.008, openness) : 0);
       const requiredEv = baseReqEv + adj.evPenalty;
       if (ev >= requiredEv && rawPlace[i] >= minProbPlace) {
         const consensusBoost = 0.70 + 0.006 * consensus;
@@ -483,8 +612,10 @@ export function buildMultiBetTickets(
     candidates.sort((a, b) => b.score - a.score);
     let added = 0;
     for (let c = 0; c < candidates.length && added < maxPlacePerRace; c++) {
+      if (simpleRaceStakeUsed >= maxSimpleRaceStake - 0.5) break;
       const cand = candidates[c];
-      const req = c === 0 ? cand.baseReqEv : cand.baseReqEv + lerp(0.02, 0.0, openness);
+      const req = c === 0 ? cand.baseReqEv : cand.baseReqEv + lerp(0.025, 0.01, openness);
+      const beforeLen = tickets.length;
       if (
         addTicket(
           'SIMPLE_PLACE',
@@ -497,18 +628,21 @@ export function buildMultiBetTickets(
         )
       ) {
         added++;
+        if (tickets.length > beforeLen) {
+          simpleRaceStakeUsed += tickets[tickets.length - 1].recommendedStake;
+        }
       }
     }
   }
 
-  // Rank contenders using calibrated win+place strength modulated by multi-signal consensus
+  // Rank contenders using calibrated win+place strength modulated by multi-signal consensus & consistency
   const topByPlace = runners
     .map((r, i) => ({
       i,
       score:
         (0.45 * winProbs[i] + 0.55 * placeStrengths[i]) *
-        (0.92 + 0.0016 * consensusOf(r)) *
-        (r.signals.daiRisk > 0.40 ? 0.85 : 1.0),
+        (0.92 + 0.0016 * consensusOf(r) + 0.03 * (r.signals.consistencyScore ?? 0)) *
+        (r.signals.daiRisk > 0.38 ? 0.82 : 1.0),
     }))
     .sort((a, b) => b.score - a.score)
     .slice(0, Math.min(8, n))
@@ -520,22 +654,28 @@ export function buildMultiBetTickets(
       placeEv: rawPlace[i] * r.estPlaceOdds - 1,
       p: rawPlace[i],
       dai: r.signals.daiRisk,
+      cons: r.signals.consistencyScore ?? 0,
     }))
-    .filter((x) => x.p >= 0.16 && x.placeEv > 0.05 && x.dai <= 0.32)
+    .filter((x) => x.p >= 0.17 && x.placeEv > 0.05 && x.dai <= 0.30 && x.cons >= -0.25)
     .sort((a, b) => b.placeEv - a.placeEv)
     .slice(0, 2)
     .map((x) => x.i);
 
-  // 3. COUPLE GAGNANT
+  // 3. COUPLE GAGNANT — tighter hit-rate floor to avoid 5% lottery dilution
   if (enabled.has('COUPLE_GAGNANT') && effectiveRunnersCount >= FORMAT_SPECS.COUPLE_GAGNANT.minRunners && topByPlace.length >= 2) {
     const spec = FORMAT_SPECS.COUPLE_GAGNANT;
-    const minEvCg = lerp(Math.max(config.minEvExotic, 0.18), Math.max(config.minEvExotic, 0.06), openness);
-    const minProbCg = Math.max(lerp(0.045, 0.018, openness), userMinBetProb);
+    const minEvCg = elasticMinEv(
+      Math.max(config.minEvExotic, 0.20),
+      Math.max(config.minEvExotic * 0.9, 0.11),
+      Math.min(config.minEvExotic, 0.055),
+      openness,
+    );
+    const minProbCg = Math.max(lerp(0.062, 0.022, openness), userMinBetProb);
     const poolCg =
       openness >= 0.45
-        ? Array.from(new Set([...topByPlace.slice(0, 7), ...valueRunners]))
+        ? Array.from(new Set([...topByPlace.slice(0, 6), ...valueRunners]))
         : topByPlace.slice(0, 5);
-    const maxCgTickets = openness >= 0.70 ? 2 : 1;
+    const maxCgTickets = openness >= 0.75 ? 2 : 1;
 
     const cgCandidates: Array<{ pair: [number, number]; prob: number; odds: number; score: number }> = [];
     for (let a = 0; a < poolCg.length; a++) {
@@ -543,10 +683,10 @@ export function buildMultiBetTickets(
         const pair: [number, number] = [poolCg[a], poolCg[b]];
         const mProb = unorderedTopKProb(pair, winProbs, placeStrengths, 2);
         const mktP = unorderedTopKProb(pair, mktWin, mktPlaceStrengths, 2);
-        const estOdds = Math.min(120, Math.max(2.2, (1 - spec.takeoutRate) / Math.max(0.005, mktP)));
+        const estOdds = Math.min(100, Math.max(2.2, (1 - spec.takeoutRate) / Math.max(0.005, mktP)));
         const ev = mProb * estOdds - 1;
         const score = ev / Math.sqrt(Math.max(2.0, estOdds));
-        if (ev > minEvCg && mProb >= minProbCg) {
+        if (ev > minEvCg && mProb >= minProbCg && avgConsensusOf(pair) >= lerp(48, 38, openness)) {
           cgCandidates.push({ pair, prob: mProb, odds: estOdds, score });
         }
       }
@@ -562,8 +702,13 @@ export function buildMultiBetTickets(
   // 4. COUPLE PLACE — highest historical ROI (+73%): unlock up to 3 pairs when openness opens
   if (enabled.has('COUPLE_PLACE') && effectiveRunnersCount >= FORMAT_SPECS.COUPLE_PLACE.minRunners && topByPlace.length >= 2) {
     const spec = FORMAT_SPECS.COUPLE_PLACE;
-    const minEvCp = lerp(Math.max(config.minEvExotic, 0.16), Math.max(config.minEvExotic, 0.05), openness);
-    const minProbCp = Math.max(lerp(0.095, 0.032, openness), userMinBetProb);
+    const minEvCp = elasticMinEv(
+      Math.max(config.minEvExotic, 0.16),
+      Math.max(config.minEvExotic * 0.78, 0.09),
+      Math.min(config.minEvExotic, 0.035),
+      openness,
+    );
+    const minProbCp = Math.max(lerp(0.095, 0.028, openness), userMinBetProb);
     const poolCp =
       openness >= 0.35
         ? Array.from(new Set([...topByPlace.slice(0, 8), ...valueRunners]))
@@ -597,12 +742,13 @@ export function buildMultiBetTickets(
     const pool2s4 = Array.from(
       new Set([...topByPlace.slice(0, openness >= 0.45 ? 8 : 7), ...valueRunners]),
     );
-    const minEv2s4 = lerp(
-      Math.max(0.10, config.minEvExotic * 0.72),
-      Math.max(0.03, config.minEvExotic * 0.45),
+    const minEv2s4 = elasticMinEv(
+      Math.max(0.11, config.minEvExotic * 0.78),
+      Math.max(0.065, config.minEvExotic * 0.52),
+      Math.min(0.025, config.minEvExotic * 0.30),
       openness,
     );
-    const minProb2s4 = Math.max(lerp(0.14, 0.042, openness), userMinBetProb);
+    const minProb2s4 = Math.max(lerp(0.14, 0.036, openness), userMinBetProb);
     const max2s4Tickets = openness >= 0.75 ? 3 : openness >= 0.35 ? 2 : 1;
 
     const spec = FORMAT_SPECS.DEUX_SUR_QUATRE;
@@ -631,12 +777,13 @@ export function buildMultiBetTickets(
   // 6. TRIO — optimize combination search across Top 6 (+ value runners) to clear 28% takeout with higher EV
   if (enabled.has('TRIO') && effectiveRunnersCount >= FORMAT_SPECS.TRIO.minRunners && topByPlace.length >= 3) {
     const spec = FORMAT_SPECS.TRIO;
-    const minEvTrio = lerp(
+    const minEvTrio = elasticMinEv(
       Math.max(config.minEvExotic + 0.08, 0.24),
-      Math.max(config.minEvExotic, 0.08),
+      Math.max(config.minEvExotic, 0.13),
+      Math.min(config.minEvExotic, 0.055),
       openness,
     );
-    const minProbTrio = Math.max(lerp(0.030, 0.012, openness), userMinBetProb);
+    const minProbTrio = Math.max(lerp(0.030, 0.010, openness), userMinBetProb);
     const poolTrio =
       openness >= 0.25
         ? Array.from(new Set([...topByPlace.slice(0, 6), ...valueRunners]))
@@ -670,12 +817,13 @@ export function buildMultiBetTickets(
   // 7. MULTI (en 5 — Top 4 contained in 5-horse selection: scan all C(7,5) combinations from top contenders + value)
   if (enabled.has('MULTI') && effectiveRunnersCount >= FORMAT_SPECS.MULTI.minRunners && topByPlace.length >= 5) {
     const spec = FORMAT_SPECS.MULTI;
-    const minEvMulti = lerp(
+    const minEvMulti = elasticMinEv(
       Math.max(config.minEvExotic + 0.06, 0.22),
-      Math.max(config.minEvExotic, 0.06),
+      Math.max(config.minEvExotic * 0.85, 0.11),
+      Math.min(config.minEvExotic, 0.045),
       openness,
     );
-    const minProbMulti = Math.max(lerp(0.042, 0.018, openness), userMinBetProb);
+    const minProbMulti = Math.max(lerp(0.042, 0.015, openness), userMinBetProb);
 
     const candidateFives: number[][] = [];
     if (openness >= 0.25) {
@@ -720,14 +868,15 @@ export function buildMultiBetTickets(
   // 8. PICK5 — high-takeout 30% bet: smooth thresholds controlled by openness
   if (enabled.has('PICK5') && effectiveRunnersCount >= FORMAT_SPECS.PICK5.minRunners && topByPlace.length >= 5) {
     const spec = FORMAT_SPECS.PICK5;
-    const minEvPick5 = lerp(
-      Math.max(config.minEvExotic + 0.75, 0.95),
-      Math.max(config.minEvExotic + 0.12, 0.25),
+    const minEvPick5 = elasticMinEv(
+      Math.max(config.minEvExotic + 0.90, 1.10),
+      Math.max(config.minEvExotic + 0.72, 0.92),
+      0.65,
       openness,
     );
-    const minProbPick5 = Math.max(lerp(0.085, 0.025, openness), userMinBetProb);
+    const minProbPick5 = Math.max(lerp(0.095, 0.048, openness), userMinBetProb);
     const candidateFives: number[][] = [topByPlace.slice(0, 5)];
-    if (openness >= 0.35 && topByPlace.length >= 6) {
+    if (openness >= 0.70 && topByPlace.length >= 6) {
       candidateFives.push([...topByPlace.slice(0, 4), topByPlace[5]]);
     }
 

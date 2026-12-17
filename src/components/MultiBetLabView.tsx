@@ -86,7 +86,7 @@ export function MultiBetLabView({
   // Custom Dutching / Multi-Kelly Interactive Calculator state
   const [dutchMarket, setDutchMarket] = useState<'GAGNANT' | 'PLACE'>('GAGNANT');
   const [dutchMode, setDutchMode] = useState<'EQUAL_RETURN' | 'MULTI_KELLY'>('EQUAL_RETURN');
-  const [dutchBudget, setDutchBudget] = useState<number>(20);
+  const [dutchBudget, setDutchBudget] = useState<number>(10);
   const [dutchRunnerNums, setDutchRunnerNums] = useState<number[]>([]);
   const [dutchResult, setDutchResult] = useState<CustomDutchingResult | null>(null);
   const [dutchLoading, setDutchLoading] = useState(false);
@@ -1067,7 +1067,7 @@ export function MultiBetLabView({
                             max={1000}
                             step={2}
                             value={dutchBudget}
-                            onChange={(e) => setDutchBudget(Math.max(4, Math.min(1000, Number(e.target.value) || 20)))}
+                            onChange={(e) => setDutchBudget(Math.max(4, Math.min(1000, Number(e.target.value) || 10)))}
                             className="w-24 px-3 py-1.5 text-sm font-mono-num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded"
                           />
                           {[10, 20, 30, 50].map((amt) => (
