@@ -100,7 +100,7 @@ service cloud.firestore {
         && (!('dailyStopLossPct' in data) || (data.dailyStopLossPct is number && data.dailyStopLossPct > 0 && data.dailyStopLossPct <= 1))
         && (!('preferFlexi' in data) || data.preferFlexi is bool)
         && (!('autoValidatePreStart' in data) || data.autoValidatePreStart is bool)
-        && (!('autoValidateLeadSeconds' in data) || (data.autoValidateLeadSeconds is number && data.autoValidateLeadSeconds >= 10 && data.autoValidateLeadSeconds <= 600))
+        && (!('autoValidateLeadSeconds' in data) || (data.autoValidateLeadSeconds is number && data.autoValidateLeadSeconds >= 60 && data.autoValidateLeadSeconds <= 120))
         && (!('maxDailyAutoStakeEur' in data) || (data.maxDailyAutoStakeEur is number && data.maxDailyAutoStakeEur >= 0 && data.maxDailyAutoStakeEur <= 10000))
         && (!('autoLossLimitPct' in data) || (data.autoLossLimitPct is number && data.autoLossLimitPct >= 0 && data.autoLossLimitPct <= 0.8))
         && (!('notifyNtfyEnabled' in data) || data.notifyNtfyEnabled is bool)
@@ -213,7 +213,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'l2Lambda', 'learningRate', 'calibrationMode', 'kellyFraction',
             'minEvWin', 'minEvPlace', 'minEvExotic', 'maxStakePct', 'bankroll',
-            'stakeScalePct', 'enabledFormats', 'pmuPool', 'recommendationOpenness', 'minBetWinProb', 'multiBetMode',
+            'stakeScalePct', 'enabledFormats', 'recommendationOpenness', 'minBetWinProb', 'multiBetMode',
             'dutchingMaxRunners', 'champReduitMaxAssoc', 'minScenarioHitProb',
             'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
             'autoValidatePreStart', 'autoValidateLeadSeconds',

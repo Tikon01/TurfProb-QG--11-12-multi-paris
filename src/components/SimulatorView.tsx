@@ -59,6 +59,8 @@ import {
   resetSimulationLossLimit,
   resetSimulationPortfolio,
   restoreSimulationBets,
+  rotateCronSecret,
+  runCronTickNow,
   saveEngineConfig,
   saveLocalSimResetAt,
   saveLocalSimulationBets,
@@ -83,6 +85,7 @@ import {
   getTicketSignature,
   isPmuFormatEligible,
   PMU_RULES,
+  scaleStakeToSimBankroll,
   validatePmuBet,
 } from '../lib/pmuRules';
 
@@ -451,6 +454,10 @@ export function SimulatorView({
   const [savingTelegram, setSavingTelegram] = useState(false);
   const [detectingTelegram, setDetectingTelegram] = useState(false);
   const [testingTelegram, setTestingTelegram] = useState(false);
+  const [cronPanelOpen, setCronPanelOpen] = useState(false);
+  const [copiedCronUrl, setCopiedCronUrl] = useState(false);
+  const [rotatingCron, setRotatingCron] = useState(false);
+  const [runningCronNow, setRunningCronNow] = useState(false);
   const scenariosSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [sortKey, setSortKey] = useState<SortKey>('createdAt');
@@ -934,28 +941,40 @@ export function SimulatorView({
 
       const eff = Math.min(d.runnersCount || d.runners.length, d.runners.length);
       const runnerNums = d.runners.map((r) => r.numPmu);
-      const validTickets = d.tickets.filter(
-        (t) =>
-          validatePmuBet({
-            format: t.format,
-            runnersCount: eff,
-            isEventRace: Boolean(d.isEventRace),
-            runnerNumbers: runnerNums,
-            selection: t.selection,
-            stake: t.recommendedStake,
-          }).valid,
-      );
+      const configBankroll = engineConfig?.bankroll ?? 200;
+      const validTickets = d.tickets
+        .map((t) => ({
+          ticket: t,
+          scaledStake: scaleStakeToSimBankroll(
+            t.recommendedStake,
+            t.format,
+            t.selection.length,
+            configBankroll,
+          ),
+        }))
+        .filter(
+          ({ ticket: t, scaledStake }) =>
+            scaledStake > 0 &&
+            validatePmuBet({
+              format: t.format,
+              runnersCount: eff,
+              isEventRace: Boolean(d.isEventRace),
+              runnerNumbers: runnerNums,
+              selection: t.selection,
+              stake: scaledStake,
+            }).valid,
+        );
       if (validTickets.length === 0) continue;
       const rk = typeof d.raceKey === 'string' ? d.raceKey.trim().toUpperCase() : '';
       const placedSetByKey = rk ? placedSignaturesByRace.byKey.get(rk) : undefined;
       const placedSetById = placedSignaturesByRace.byId.get(d.raceId);
-      const bets = validTickets.map((t) => {
+      const bets = validTickets.map(({ ticket: t, scaledStake }) => {
         const sig = getTicketSignature(t.format, t.selection);
         return {
           format: t.format,
           label: getDisplayFormatLabel(t.format, eff),
           selection: t.selection,
-          stake: t.recommendedStake,
+          stake: scaledStake,
           ev: t.ev,
           estOdds: t.estOdds,
           modelProb: t.modelProb,
@@ -977,7 +996,7 @@ export function SimulatorView({
     }
     rows.sort((a, b) => compareUpcomingFirst(a.race, b.race));
     return rows;
-  }, [recommendedRaceDetails, placedSignaturesByRace, nowMs]);
+  }, [recommendedRaceDetails, placedSignaturesByRace, nowMs, engineConfig?.bankroll]);
 
   const selectedRaceRecRow = useMemo(
     () => recommendedRows.find((r) => r.race.raceId === raceDetail?.raceId) || null,
@@ -1672,6 +1691,60 @@ export function SimulatorView({
       });
     } finally {
       setTestingTelegram(false);
+    }
+  };
+
+  const fullCronUrl = useMemo(() => {
+    const p = simData?.autoBetting?.cronPathWithSecret;
+    if (!p || typeof window === 'undefined') return '';
+    return `${window.location.origin}${p}`;
+  }, [simData?.autoBetting?.cronPathWithSecret]);
+
+  const externalCronAlive = useMemo(() => {
+    const ts = simData?.autoBetting?.lastExternalCronAt;
+    if (!ts) return false;
+    const ms = Date.parse(ts);
+    return Number.isFinite(ms) && nowMs - ms <= 4 * 60_000;
+  }, [simData?.autoBetting?.lastExternalCronAt, nowMs]);
+
+  const handleRunCronNow = async () => {
+    setRunningCronNow(true);
+    setRecFeedback(null);
+    try {
+      const res = await runCronTickNow();
+      setSimData(res.simulation);
+      await loadAll();
+      setRecFeedback({
+        type: 'ok',
+        text: `Cycle PMU & auto-validation exécuté à ${res.checkedAt ? fmtLastSync(res.checkedAt) : 'l’instant'}.`,
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Échec de l’exécution immédiate du cycle.',
+      });
+    } finally {
+      setRunningCronNow(false);
+    }
+  };
+
+  const handleRotateCronSecret = async () => {
+    setRotatingCron(true);
+    setRecFeedback(null);
+    try {
+      await rotateCronSecret();
+      await loadAll();
+      setRecFeedback({
+        type: 'ok',
+        text: 'Nouvelle URL 24h/24 générée. Pensez à mettre à jour votre tâche sur cron-job.org.',
+      });
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de régénérer la clé 24h/24.',
+      });
+    } finally {
+      setRotatingCron(false);
     }
   };
 
@@ -2482,30 +2555,121 @@ export function SimulatorView({
           </div>
         </div>
 
-        <div className="px-6 py-2.5 bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-          <span className="font-medium text-slate-700 dark:text-slate-300">
-            {autoBetEnabled
-              ? `Validation automatique active à ${leadSecDraft} s avant départ (pilotée par « Dernier pari avant départ » ci-dessus)`
-              : 'Validation automatique désactivée (validation manuelle uniquement · case « Dernier pari avant départ » ci-dessus)'}
-          </span>
-          <div className="flex flex-wrap items-center gap-3 font-mono-num text-[11px]">
-            {(engineConfig?.autoLossLimitPct ?? simData.autoBetting?.autoLossLimitPct ?? 0) > 0 &&
-            simData.autoBetting?.lossLimitLocked ? (
-              <span className="text-rose-700 dark:text-rose-400 font-semibold">
-                Mises auto bloquées (seuil perte {Math.round((simData.autoBetting?.autoLossLimitPct ?? 0) * 100)} % atteint · perte {(simData.autoBetting?.lossLimitCurrentLossEur ?? 0).toFixed(2)} €{simData.autoBetting?.lossLimitTriggerFloorEur != null ? ` · plancher ${simData.autoBetting.lossLimitTriggerFloorEur.toFixed(2)} €` : ''} · cliquez « Reset seuil perte »)
-              </span>
-            ) : simData.autoBetting?.dailyLimitReached ? (
-              <span className="text-amber-700 dark:text-amber-400 font-semibold">
-                Plafond quotidien atteint ({simData.autoBetting.todayTotalStake?.toFixed(2)} € / {simData.autoBetting.maxDailyAutoStakeEur?.toFixed(0)} €)
-              </span>
-            ) : (
-              <span className="text-slate-600 dark:text-slate-400">
-                {autoBetEnabled
-                  ? `Serveur actif (${leadSecDraft} s)${autoPlacedTodayCount > 0 ? ` · ${autoPlacedTodayCount} validé${autoPlacedTodayCount > 1 ? 's' : ''} auto aujourd’hui` : ''}${(simData.autoBetting?.maxDailyAutoStakeEur ?? 0) > 0 ? ` · Jour ${(simData.autoBetting?.todayTotalStake ?? 0).toFixed(0)}/${simData.autoBetting?.maxDailyAutoStakeEur?.toFixed(0)} €` : ''}${(simData.autoBetting?.autoLossLimitPct ?? 0) > 0 && simData.autoBetting?.lossLimitTriggerFloorEur != null ? ` · Seuil perte ${Math.round((simData.autoBetting?.autoLossLimitPct ?? 0) * 100)} % (plancher ${simData.autoBetting.lossLimitTriggerFloorEur.toFixed(2)} €)` : ''}`
-                  : 'Mode manuel'}
-              </span>
-            )}
+        <div className="bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800 text-xs">
+          <div className="px-6 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <span className="font-medium text-slate-700 dark:text-slate-300">
+              {autoBetEnabled
+                ? `Validation automatique active à ${leadSecDraft} s avant départ (pilotée par « Dernier pari avant départ » ci-dessus)`
+                : 'Validation automatique désactivée (validation manuelle uniquement · case « Dernier pari avant départ » ci-dessus)'}
+            </span>
+            <div className="flex flex-wrap items-center gap-3 font-mono-num text-[11px]">
+              {(engineConfig?.autoLossLimitPct ?? simData.autoBetting?.autoLossLimitPct ?? 0) > 0 &&
+              simData.autoBetting?.lossLimitLocked ? (
+                <span className="text-rose-700 dark:text-rose-400 font-semibold">
+                  Mises auto bloquées (seuil perte {Math.round((simData.autoBetting?.autoLossLimitPct ?? 0) * 100)} % atteint · perte {(simData.autoBetting?.lossLimitCurrentLossEur ?? 0).toFixed(2)} €{simData.autoBetting?.lossLimitTriggerFloorEur != null ? ` · plancher ${simData.autoBetting.lossLimitTriggerFloorEur.toFixed(2)} €` : ''} · cliquez « Reset seuil perte »)
+                </span>
+              ) : simData.autoBetting?.dailyLimitReached ? (
+                <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                  Plafond quotidien atteint ({simData.autoBetting.todayTotalStake?.toFixed(2)} € / {simData.autoBetting.maxDailyAutoStakeEur?.toFixed(0)} €)
+                </span>
+              ) : (
+                <span className="text-slate-600 dark:text-slate-400">
+                  {autoBetEnabled
+                    ? `Serveur actif (${leadSecDraft} s)${autoPlacedTodayCount > 0 ? ` · ${autoPlacedTodayCount} validé${autoPlacedTodayCount > 1 ? 's' : ''} auto aujourd’hui` : ''}${(simData.autoBetting?.maxDailyAutoStakeEur ?? 0) > 0 ? ` · Jour ${(simData.autoBetting?.todayTotalStake ?? 0).toFixed(0)}/${simData.autoBetting?.maxDailyAutoStakeEur?.toFixed(0)} €` : ''}${(simData.autoBetting?.autoLossLimitPct ?? 0) > 0 && simData.autoBetting?.lossLimitTriggerFloorEur != null ? ` · Seuil perte ${Math.round((simData.autoBetting?.autoLossLimitPct ?? 0) * 100)} % (plancher ${simData.autoBetting.lossLimitTriggerFloorEur.toFixed(2)} €)` : ''}`
+                    : 'Mode manuel'}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setCronPanelOpen((o) => !o)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-sans font-semibold cursor-pointer whitespace-nowrap ${
+                  externalCronAlive
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
+                    : 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+                }`}
+              >
+                {externalCronAlive ? '24h/24 PC éteint : Actif' : 'Activer 24h/24 (PC éteint)'}
+                {cronPanelOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              </button>
+            </div>
           </div>
+
+          {cronPanelOpen && (
+            <div className="px-6 py-3.5 border-t border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/90 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  Exécution automatique 24h/24 même ordinateur éteint (réveil serveur Cloud)
+                </div>
+                <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+                  {simData.autoBetting?.lastExternalCronAt
+                    ? `Dernier ping externe : ${fmtLastSync(simData.autoBetting.lastExternalCronAt)}`
+                    : 'Aucun ping externe reçu depuis le démarrage'}
+                  {simData.autoBetting?.lastCheckedAt
+                    ? ` · Dernier contrôle : ${fmtLastSync(simData.autoBetting.lastCheckedAt)}`
+                    : ''}
+                </span>
+              </div>
+              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                Sans visiteur ou lorsque votre ordinateur est éteint, le serveur Cloud se met en veille et interrompt ses vérifications internes. Pour enregistrer chaque pari dans votre fenêtre ({leadSecDraft} s avant départ) et recevoir Telegram 24h/24 :
+              </p>
+              <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-300">
+                <li>
+                  Publiez l’application (bouton <strong>Déployer / Publier</strong> d’AI Studio) puis ouvrez son URL publiée.
+                </li>
+                <li>
+                  Créez un compte gratuit sur <strong>cron-job.org</strong> (ou Cloud Scheduler) avec une tâche <strong>toutes les 1 minute</strong> pointant en <code className="font-mono-num">GET</code> sur votre URL privée ci-dessous :
+                </li>
+              </ol>
+              {fullCronUrl && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={fullCronUrl}
+                    aria-label="URL de déclenchement automatique 24h/24"
+                    className="flex-1 min-w-[260px] px-3 py-1.5 text-[11px] font-mono-num bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(fullCronUrl).then(() => {
+                        setCopiedCronUrl(true);
+                        setTimeout(() => setCopiedCronUrl(false), 1800);
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedCronUrl ? 'URL copiée' : 'Copier l’URL'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={runningCronNow}
+                    onClick={() => void handleRunCronNow()}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${runningCronNow ? 'animate-spin' : ''}`} />
+                    {runningCronNow ? 'Exécution...' : 'Tester le cycle maintenant'}
+                  </button>
+                  {!simData.autoBetting?.cronManagedByEnv && (
+                    <button
+                      type="button"
+                      disabled={rotatingCron}
+                      onClick={() => void handleRotateCronSecret()}
+                      className="px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      {rotatingCron ? 'Rotation...' : 'Régénérer la clé'}
+                    </button>
+                  )}
+                </div>
+              )}
+              {isInIframe && (
+                <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                  Note : vous êtes dans l’aperçu AI Studio ; pour un fonctionnement 24h/24 ordinateur éteint, configurez cron-job.org avec l’URL de votre application publiée suivie du même chemin <code className="font-mono-num">/api/cron/tick?secret=...</code>.
+                </p>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Notifications : Telegram (recommandé) + Push direct Web + ntfy optionnel */}

@@ -173,7 +173,7 @@ export function sanitizeEngineSettingsForFirestore(
     out.autoValidatePreStart = cfg.autoValidatePreStart;
   }
   if (typeof cfg.autoValidateLeadSeconds === 'number' && Number.isFinite(cfg.autoValidateLeadSeconds)) {
-    out.autoValidateLeadSeconds = clampNum(cfg.autoValidateLeadSeconds, 10, 600, 60);
+    out.autoValidateLeadSeconds = clampNum(cfg.autoValidateLeadSeconds, 60, 120, 60);
   }
   if (typeof cfg.maxDailyAutoStakeEur === 'number' && Number.isFinite(cfg.maxDailyAutoStakeEur)) {
     out.maxDailyAutoStakeEur = Math.round(clampNum(cfg.maxDailyAutoStakeEur, 0, 10000, 0));

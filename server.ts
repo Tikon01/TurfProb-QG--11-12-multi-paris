@@ -37,7 +37,9 @@ import {
   getRaceBettingStatus,
   getTicketSignature,
   PMU_RULES,
+  scaleStakeToSimBankroll,
   settlePmuBet,
+  STARTING_SIM_BANKROLL,
   validatePmuBet,
 } from './src/lib/pmuRules.ts';
 import { writeJsonAtomic } from './server/fsAtomic.ts';
@@ -70,6 +72,46 @@ const SIM_BETS_PATH = path.join(DATA_DIR, 'simulation-bets.json');
 const ENGINE_CONFIG_PATH = path.join(DATA_DIR, 'engine-config.json');
 const WEB_PUSH_PATH = path.join(DATA_DIR, 'web-push.json');
 const TELEGRAM_CONFIG_PATH = path.join(DATA_DIR, 'telegram-config.json');
+const CRON_SECRET_PATH = path.join(DATA_DIR, 'cron-secret.json');
+
+let cachedRuntimeCronSecret: string | null = null;
+let lastExternalCronAt: string | null = null;
+
+function loadOrProvisionCronSecret(): { secret: string; managedByEnv: boolean } {
+  const envSecret = process.env.CRON_SECRET?.trim();
+  if (envSecret && envSecret.length >= 12) {
+    return { secret: envSecret, managedByEnv: true };
+  }
+  if (cachedRuntimeCronSecret) {
+    return { secret: cachedRuntimeCronSecret, managedByEnv: false };
+  }
+  try {
+    if (fs.existsSync(CRON_SECRET_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(CRON_SECRET_PATH, 'utf8')) as { secret?: unknown };
+      if (typeof parsed.secret === 'string' && parsed.secret.trim().length >= 16) {
+        cachedRuntimeCronSecret = parsed.secret.trim();
+        return { secret: cachedRuntimeCronSecret, managedByEnv: false };
+      }
+    }
+  } catch {
+    // regenerate if corrupted
+  }
+  const generated = crypto.randomBytes(24).toString('hex');
+  cachedRuntimeCronSecret = generated;
+  try {
+    writeJsonAtomic(CRON_SECRET_PATH, { secret: generated, createdAt: new Date().toISOString() }, true);
+  } catch (err) {
+    console.error('[TurfProb RV] Failed to persist cron secret:', err);
+  }
+  return { secret: generated, managedByEnv: false };
+}
+
+function rotateRuntimeCronSecret(): string {
+  const generated = crypto.randomBytes(24).toString('hex');
+  cachedRuntimeCronSecret = generated;
+  writeJsonAtomic(CRON_SECRET_PATH, { secret: generated, rotatedAt: new Date().toISOString() }, true);
+  return generated;
+}
 
 interface StoredTelegramConfig {
   enabled: boolean;
@@ -909,7 +951,7 @@ async function syncPmuAndRecalibrate(
         syncStats.newPastFinishes > 0 ||
         syncStats.newlyFinishedToday > 0 ||
         syncStats.addedRaces > 0 ||
-        syncStats.updatedRaces > 0;
+        syncStats.updatedPastRaces > 0;
 
       if (shouldRecalibrate && dataset && engineResult) {
         const note = dayRolledOver
@@ -924,6 +966,13 @@ async function syncPmuAndRecalibrate(
           `[TurfProb RV] PMU Sync & Recalibration: +${syncStats.addedRaces} races, ${syncStats.updatedRaces} updated, ${settledCount} bets settled`,
         );
       } else {
+        if (syncStats.updatedTodayOddsRaces > 0 && dataset && engineResult) {
+          for (const race of dataset.races) {
+            if (race.raceDate === parisToday && !race.isFinished) {
+              engineResult.rescoreTodayRace(race, currentConfig);
+            }
+          }
+        }
         settlePendingBetsFromEngine();
       }
       return syncStats;
@@ -1060,7 +1109,10 @@ function formatSingleBetNotification(
     : `• Numéros : ${ticket.selection.join(sep)}`;
 
   const courseLine = `Course : R${detail.reunionNum}C${detail.courseNum} — ${detail.hippodrome} · ${detail.title}`;
-  const startLine = `Départ : ${formatTimeParisHHhMM(detail.startTime)} (dans ${formatRemainingLeadLabel(remainingSec)})`;
+  const startLine =
+    remainingSec > 0
+      ? `Départ : ${formatTimeParisHHhMM(detail.startTime)} (dans ${formatRemainingLeadLabel(remainingSec)})`
+      : `Départ : ${formatTimeParisHHhMM(detail.startTime)} (départ imminent)`;
   const formulaLine = `• Formule PMU : ${label}`;
   const stakeLine = `• Mise à jouer : ${formatEuroStakeFr(ticket.recommendedStake)} €`;
 
@@ -1213,14 +1265,23 @@ async function dispatchSingleBetNotification(
   let delivered = false;
 
   if (isTelegramActive()) {
-    try {
-      await sendTelegramPush(telegramConfig.botToken, telegramConfig.chatId, telegramText);
-      delivered = true;
-      console.log(
-        `[TurfProb RV] Notification Telegram T-${Math.round(remainingSec)}s envoyée pour ${detail.raceKey} (${ticket.format})`,
-      );
-    } catch (err) {
-      console.error('[TurfProb RV] Erreur Telegram:', err instanceof Error ? err.message : err);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await sendTelegramPush(telegramConfig.botToken, telegramConfig.chatId, telegramText);
+        delivered = true;
+        console.log(
+          `[TurfProb RV] Notification Telegram T-${Math.max(0, Math.round(remainingSec))}s envoyée pour ${detail.raceKey} (${ticket.format})`,
+        );
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isClientConfigError = /\(400\)|\(401\)|\(403\)|\(404\)/.test(msg);
+        if (attempt < 2 && !isClientConfigError) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+          continue;
+        }
+        console.error('[TurfProb RV] Erreur Telegram:', msg);
+      }
     }
   }
 
@@ -1229,7 +1290,7 @@ async function dispatchSingleBetNotification(
     if (pushRes.sentCount > 0) {
       delivered = true;
       console.log(
-        `[TurfProb RV] Notification Push Web T-${Math.round(remainingSec)}s envoyée à ${pushRes.sentCount} appareil(s) pour ${detail.raceKey} (${ticket.format})`,
+        `[TurfProb RV] Notification Push Web T-${Math.max(0, Math.round(remainingSec))}s envoyée à ${pushRes.sentCount} appareil(s) pour ${detail.raceKey} (${ticket.format})`,
       );
     } else if (pushRes.lastError) {
       console.error('[TurfProb RV] Erreur Push Web:', pushRes.lastError);
@@ -1238,21 +1299,30 @@ async function dispatchSingleBetNotification(
 
   const cleanTopic = sanitizeNtfyTopic(currentConfig.notifyNtfyTopic);
   if (currentConfig.notifyNtfyEnabled === true && cleanTopic) {
-    try {
-      await sendNtfyPush(cleanTopic, title, body);
-      delivered = true;
-      console.log(
-        `[TurfProb RV] Notification ntfy T-${Math.round(remainingSec)}s envoyée sur ${cleanTopic} pour ${detail.raceKey} (${ticket.format})`,
-      );
-    } catch (err) {
-      console.error('[TurfProb RV] Erreur envoi ntfy:', err instanceof Error ? err.message : err);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await sendNtfyPush(cleanTopic, title, body);
+        delivered = true;
+        console.log(
+          `[TurfProb RV] Notification ntfy T-${Math.max(0, Math.round(remainingSec))}s envoyée sur ${cleanTopic} pour ${detail.raceKey} (${ticket.format})`,
+        );
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isQuota = /\(429\)/.test(msg);
+        if (attempt < 2 && !isQuota) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+          continue;
+        }
+        console.error('[TurfProb RV] Erreur envoi ntfy:', msg);
+      }
     }
   }
 
   return delivered;
 }
 
-async function runPreStartCycle(): Promise<void> {
+async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Promise<void> {
   if (!dataset || !engineResult) return;
   if (activePreStartCyclePromise) return activePreStartCyclePromise;
 
@@ -1273,19 +1343,35 @@ async function runPreStartCycle(): Promise<void> {
       const leadSec = getEffectiveLeadSeconds();
       const leadMs = leadSec * 1000;
 
-      const candidates = engineResult.raceSummaries
-        .filter((r) => {
-          if (r.isFinished) return false;
-          if (autoTriggeredRaceKeys.has(r.raceKey.trim().toUpperCase())) return false;
-          const startMs = Date.parse(r.startTime);
-          if (!Number.isFinite(startMs)) return false;
-          const diffMs = startMs - nowMs;
-          // Generous pre-filter in case PMU startTime shifted slightly since last background sync
-          return diffMs >= -15_000 && diffMs <= leadMs + 45_000;
-        })
-        .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+      const findCandidates = (refMs: number) =>
+        engineResult!.raceSummaries
+          .filter((r) => {
+            if (r.isFinished) return false;
+            if (autoTriggeredRaceKeys.has(r.raceKey.trim().toUpperCase())) return false;
+            const startMs = Date.parse(r.startTime);
+            if (!Number.isFinite(startMs)) return false;
+            const diffMs = startMs - refMs;
+            // Generous pre-filter for delayed PMU starts (-45s) or slight start shifts (+45s)
+            return diffMs >= -45_000 && diffMs <= leadMs + 45_000;
+          })
+          .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
 
+      let candidates = findCandidates(nowMs);
       if (candidates.length === 0) return;
+
+      // When triggered by a 1-min external cron just before entering [0, leadSec] (within 14s of window edge),
+      // wait briefly inside the cron request so a 60s tick boundary never misses the bet window completely.
+      if (options.waitInsideCron) {
+        const firstStartMs = Date.parse(candidates[0].startTime);
+        const diffToFirst = firstStartMs - Date.now();
+        if (diffToFirst > leadMs && diffToFirst <= leadMs + 14_000) {
+          const waitMs = Math.min(14_500, Math.max(250, diffToFirst - leadMs + 300));
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          lastAutoBetCheckedAt = new Date().toISOString();
+          candidates = findCandidates(Date.now());
+          if (candidates.length === 0) return;
+        }
+      }
 
       for (const summary of candidates) {
         const raw = engineResult.rawRaceById.get(summary.raceId);
@@ -1294,10 +1380,12 @@ async function runPreStartCycle(): Promise<void> {
         const summaryRaceKey = summary.raceKey.trim().toUpperCase();
         if (autoTriggeredRaceKeys.has(summaryRaceKey)) continue;
 
+        let bettingOpenOnPmu: boolean | null = null;
         try {
           const status = await syncLiveOddsForRace(raw, true);
           lastSyncedAt = new Date().toISOString();
           lastRaceLiveFetchMs.set(raw.raceId, Date.now());
+          bettingOpenOnPmu = status.bettingOpenOnPmu ?? null;
           if (status.changed && engineResult) {
             recomputeDatasetMeta(dataset);
             engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
@@ -1306,24 +1394,65 @@ async function runPreStartCycle(): Promise<void> {
           // fallback to latest cached runner odds
         }
 
-        const freshDetail = engineResult.rescoreTodayRace(raw, currentConfig);
+        let freshDetail = engineResult.rescoreTodayRace(raw, currentConfig);
         if (freshDetail.isFinished) {
           pendingTrackRecordRecalibration = true;
           settlePendingBetsFromEngine();
           continue;
         }
 
-        const freshNowMs = Date.now();
-        const freshStartMs = Date.parse(freshDetail.startTime);
+        let freshNowMs = Date.now();
+        let freshStartMs = Date.parse(freshDetail.startTime);
         if (!Number.isFinite(freshStartMs)) continue;
-        const freshDiffMs = freshStartMs - freshNowMs;
+        let freshDiffMs = freshStartMs - freshNowMs;
 
-        // Strict window enforcement AFTER fresh PMU startTime sync:
-        // Active strictly within [0, leadSec] seconds before departure
-        if (freshDiffMs <= 0 || freshDiffMs > leadMs) {
+        // If external cron arrived seconds before entering the window after PMU live sync, pause briefly up to 14s
+        if (options.waitInsideCron && freshDiffMs > leadMs && freshDiffMs <= leadMs + 14_000) {
+          const waitMs = Math.min(14_500, Math.max(250, freshDiffMs - leadMs + 300));
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          try {
+            const recheck = await syncLiveOddsForRace(raw, true);
+            lastSyncedAt = new Date().toISOString();
+            lastRaceLiveFetchMs.set(raw.raceId, Date.now());
+            bettingOpenOnPmu = recheck.bettingOpenOnPmu ?? bettingOpenOnPmu;
+            if (recheck.changed && engineResult) {
+              recomputeDatasetMeta(dataset);
+              engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
+            }
+          } catch {
+            // ignore transient error
+          }
+          freshDetail = engineResult.rescoreTodayRace(raw, currentConfig);
+          if (freshDetail.isFinished) {
+            pendingTrackRecordRecalibration = true;
+            settlePendingBetsFromEngine();
+            continue;
+          }
+          freshNowMs = Date.now();
+          freshStartMs = Date.parse(freshDetail.startTime);
+          if (!Number.isFinite(freshStartMs)) continue;
+          freshDiffMs = freshStartMs - freshNowMs;
+        }
+
+        if (freshDiffMs > leadMs) {
           continue;
         }
-        if (!getRaceBettingStatus(freshDetail, freshNowMs).allowed) {
+
+        const inNormalWindow =
+          freshDiffMs > 0 &&
+          freshDiffMs <= leadMs &&
+          bettingOpenOnPmu !== false &&
+          getRaceBettingStatus(freshDetail, freshNowMs).allowed;
+
+        // Delayed PMU start / 1-min-cron jitter rescue: if PMU still reports betting open ('A_PARTIR')
+        // or if scheduled start passed by <= 12s without PMU marking 'COURSE'/'ARRIVEE' yet
+        const inDelayedStartRescue =
+          freshDiffMs <= 0 &&
+          freshDiffMs >= -45_000 &&
+          !freshDetail.isFinished &&
+          (bettingOpenOnPmu === true || (bettingOpenOnPmu === null && freshDiffMs >= -12_000));
+
+        if (!inNormalWindow && !inDelayedStartRescue) {
           continue;
         }
 
@@ -1337,10 +1466,11 @@ async function runPreStartCycle(): Promise<void> {
           continue;
         }
 
-        const remainingSec = Math.max(1, Math.round(freshDiffMs / 1000));
+        const remainingSec = freshDiffMs > 0 ? Math.max(1, Math.round(freshDiffMs / 1000)) : 0;
         const placed = placeRecommendedTicketsForRaceInternal(freshDetail, {
           autoPlaced: true,
           allowPartialBudget: true,
+          allowDelayedPmuStart: inDelayedStartRescue,
         });
 
         if (placed.placedCount === 0) {
@@ -1428,8 +1558,8 @@ async function runPreStartCycle(): Promise<void> {
   return activePreStartCyclePromise;
 }
 
-async function runAutoValidatePreStartTick(): Promise<void> {
-  await runPreStartCycle();
+async function runAutoValidatePreStartTick(options: { waitInsideCron?: boolean } = {}): Promise<void> {
+  await runPreStartCycle(options);
 }
 
 async function runPreStartNotifyTick(): Promise<void> {
@@ -1603,33 +1733,20 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
   };
 }
 
-const STARTING_SIM_BANKROLL = 200;
-
 function scaleRecommendedTicketToSimBankroll(
   recommendedStake: number,
   format: BetFormat,
   selectionLength: number,
   configBankroll: number,
 ): number {
-  const rule = PMU_RULES[format];
-  const isMultiChoice = selectionLength > rule.selectionSize;
-  const step = isMultiChoice && rule.flexiAllowed ? 0.5 : 1;
-  const minAllowed = isMultiChoice && rule.flexiAllowed ? rule.minStakeEur : rule.baseStakeEuro;
-  if (!Number.isFinite(recommendedStake) || recommendedStake <= 0) return 0;
-  if (!Number.isFinite(configBankroll) || configBankroll <= STARTING_SIM_BANKROLL) {
-    return Number(recommendedStake.toFixed(2));
-  }
-  const ratio = STARTING_SIM_BANKROLL / configBankroll;
-  const raw = recommendedStake * ratio;
-  const rounded = Math.round(raw / step) * step;
-  return Number(Math.max(minAllowed, Math.min(recommendedStake, rounded)).toFixed(2));
+  return scaleStakeToSimBankroll(recommendedStake, format, selectionLength, configBankroll);
 }
 
 function getTodayAutoSimStake(): number {
-  const activeToday = getActiveTodayDate();
+  const parisToday = getParisTodayDate();
   return Number(
     simulationBets
-      .filter((b) => b.raceDate === activeToday && Boolean(b.autoPlaced))
+      .filter((b) => b.raceDate === parisToday && Boolean(b.autoPlaced))
       .reduce((s, b) => s + b.stake, 0)
       .toFixed(2),
   );
@@ -1851,7 +1968,7 @@ function settleSimulationBet(
 
 function placeRecommendedTicketsForRaceInternal(
   detail: RaceDetail,
-  options: { autoPlaced?: boolean; allowPartialBudget?: boolean } = {},
+  options: { autoPlaced?: boolean; allowPartialBudget?: boolean; allowDelayedPmuStart?: boolean } = {},
 ): {
   placedCount: number;
   totalStakePlaced: number;
@@ -1859,7 +1976,7 @@ function placeRecommendedTicketsForRaceInternal(
   insufficientBalanceError?: string;
 } {
   const bettingStatus = getRaceBettingStatus(detail);
-  if (!bettingStatus.allowed) {
+  if (!bettingStatus.allowed && !(options.allowDelayedPmuStart && !detail.isFinished)) {
     return { placedCount: 0, totalStakePlaced: 0, bets: [] };
   }
 
@@ -2067,14 +2184,13 @@ async function startServer() {
   });
 
   app.get('/api/cron/tick', async (req, res) => {
-    const cronSecret = process.env.CRON_SECRET?.trim();
-    if (!cronSecret) {
-      return res.status(503).json({ error: 'CRON_SECRET non configuré sur le serveur.' });
-    }
+    const { secret: cronSecret } = loadOrProvisionCronSecret();
+    const headerCron =
+      typeof req.headers['x-cron-secret'] === 'string' ? req.headers['x-cron-secret'].trim() : '';
     const provided =
       typeof req.query.secret === 'string'
         ? req.query.secret.trim()
-        : extractBearerToken(req) || '';
+        : headerCron || extractBearerToken(req) || '';
     if (!provided) {
       return res.status(401).json({ error: 'Unauthorized' });
     }
@@ -2086,13 +2202,33 @@ async function startServer() {
     if (isBooting || !engineResult) {
       return res.status(503).json({ ready: false, booting: isBooting });
     }
-    await runAutoValidatePreStartTick();
-    void refreshTodayOpenOddsBackground();
+    lastExternalCronAt = new Date().toISOString();
+
+    const parisToday = getParisTodayDate();
+    const dayRolledOver = parisToday !== lastCalibratedParisDate;
     const lastFullMs = lastSyncedAt ? Date.parse(lastSyncedAt) : 0;
-    if (Date.now() - lastFullMs > 4 * 60_000) {
-      void syncPmuAndRecalibrate({ force: false });
+    const syncAgeMs = Number.isFinite(lastFullMs) && lastFullMs > 0 ? Date.now() - lastFullMs : Infinity;
+
+    if (dayRolledOver || syncAgeMs > 4 * 60_000) {
+      await syncPmuAndRecalibrate({ force: dayRolledOver });
+    } else if (syncAgeMs > 18_000) {
+      await refreshTodayOpenOddsBackground();
     }
-    res.json({ ok: true, ready: true });
+
+    await runAutoValidatePreStartTick({ waitInsideCron: true });
+
+    const autoPlacedTodayCount = simulationBets.filter(
+      (bet) => bet.autoPlaced && bet.raceDate === parisToday,
+    ).length;
+
+    res.json({
+      ok: true,
+      ready: true,
+      checkedAt: lastAutoBetCheckedAt,
+      lastSyncedAt,
+      lastExternalCronAt,
+      autoPlacedTodayCount,
+    });
   });
 
   // Public authentication endpoints
@@ -2509,12 +2645,13 @@ async function startServer() {
     const settled = simulationBets.filter((b) => b.status !== 'PENDING');
     const won = settled.filter((b) => b.status === 'WON').length;
     const { wallet, equityCurve } = computeSimulationWalletAndCurve();
-    const activeToday = getActiveTodayDate();
+    const parisToday = getParisTodayDate();
     const autoPlacedTodayCount = simulationBets.filter(
-      (b) => b.autoPlaced && b.raceDate === activeToday,
+      (b) => b.autoPlaced && b.raceDate === parisToday,
     ).length;
     const todayTotalStake = getTodayAutoSimStake();
     const maxDailyAutoStakeEur = Math.max(0, currentConfig.maxDailyAutoStakeEur ?? 0);
+    const { secret: cronSecret, managedByEnv: cronManagedByEnv } = loadOrProvisionCronSecret();
     return {
       bets: simulationBets.map((b) => enrichSimulationBet(b, simulationBets)),
       deletedBetIds: Array.from(deletedBetIds).slice(-500),
@@ -2536,6 +2673,10 @@ async function startServer() {
         leadSeconds: getEffectiveLeadSeconds(),
         lastCheckedAt: lastAutoBetCheckedAt,
         lastAutoPlacedAt: lastAutoBetPlacedAt,
+        lastExternalCronAt,
+        cronConfigured: Boolean(cronSecret),
+        cronManagedByEnv,
+        cronPathWithSecret: `/api/cron/tick?secret=${encodeURIComponent(cronSecret)}`,
         autoPlacedTodayCount,
         maxDailyAutoStakeEur,
         todayTotalStake,
@@ -2565,6 +2706,39 @@ async function startServer() {
       },
     };
   }
+
+  app.post('/api/cron/rotate', (_req, res) => {
+    const { managedByEnv } = loadOrProvisionCronSecret();
+    if (managedByEnv) {
+      return res.status(400).json({
+        error: 'La clé cron est gérée par la variable serveur CRON_SECRET et ne peut pas être régénérée ici.',
+      });
+    }
+    const nextSecret = rotateRuntimeCronSecret();
+    res.json({
+      ok: true,
+      cronPathWithSecret: `/api/cron/tick?secret=${encodeURIComponent(nextSecret)}`,
+    });
+  });
+
+  app.post('/api/cron/run-now', async (_req, res) => {
+    if (isBooting || !engineResult) {
+      return res.status(503).json({ error: 'Moteur en cours de chargement' });
+    }
+    const parisToday = getParisTodayDate();
+    if (parisToday !== lastCalibratedParisDate || !lastSyncedAt) {
+      await syncPmuAndRecalibrate({ force: parisToday !== lastCalibratedParisDate });
+    } else {
+      await refreshTodayOpenOddsBackground();
+    }
+    await runAutoValidatePreStartTick({ waitInsideCron: false });
+    res.json({
+      ok: true,
+      checkedAt: lastAutoBetCheckedAt,
+      lastSyncedAt,
+      simulation: buildSimulationPayload(),
+    });
+  });
 
   app.post('/api/telegram/config', (req, res) => {
     const enabled = req.body?.enabled !== false;

@@ -1059,6 +1059,28 @@ export function getRaceBettingStatus(
   };
 }
 
+export const STARTING_SIM_BANKROLL = 200;
+
+export function scaleStakeToSimBankroll(
+  recommendedStake: number,
+  format: BetFormat,
+  selectionLength: number,
+  configBankroll: number,
+): number {
+  const rule = PMU_RULES[format];
+  if (!rule || !Number.isFinite(recommendedStake) || recommendedStake <= 0) return 0;
+  const isMultiChoice = selectionLength > rule.selectionSize;
+  const step = isMultiChoice && rule.flexiAllowed ? 0.5 : 1;
+  const minAllowed = isMultiChoice && rule.flexiAllowed ? rule.minStakeEur : rule.baseStakeEuro;
+  if (!Number.isFinite(configBankroll) || configBankroll <= STARTING_SIM_BANKROLL) {
+    return Number(recommendedStake.toFixed(2));
+  }
+  const ratio = STARTING_SIM_BANKROLL / configBankroll;
+  const raw = recommendedStake * ratio;
+  const rounded = Math.round(raw / step) * step;
+  return Number(Math.max(minAllowed, Math.min(recommendedStake, rounded)).toFixed(2));
+}
+
 export function getTicketSignature(format: BetFormat, selection: number[]): string {
   const ordered = PMU_RULES[format]?.ordered ?? false;
   const arr = ordered ? [...selection] : [...selection].sort((a, b) => a - b);
@@ -1080,4 +1102,5 @@ export function getBetSelectionSignature(
   }
   return `${rk}|${format}|${nums.join('-')}`;
 }
+
 

@@ -276,10 +276,44 @@ async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T)
 export interface PmuSyncResult {
   addedRaces: number;
   updatedRaces: number;
+  updatedPastRaces: number;
+  updatedTodayOddsRaces: number;
   newPastFinishes: number;
   newlyFinishedToday: number;
   syncedDates: string[];
   syncedAt: string;
+}
+
+function hasRawRaceChanged(prev: RawRace, next: RawRace): boolean {
+  if (
+    prev.isFinished !== next.isFinished ||
+    prev.isEventRace !== next.isEventRace ||
+    prev.startTime !== next.startTime ||
+    prev.runnersCount !== next.runnersCount ||
+    prev.runners.length !== next.runners.length ||
+    prev.officialOrder.length !== next.officialOrder.length ||
+    prev.officialOrder.some((n, idx) => next.officialOrder[idx] !== n)
+  ) {
+    return true;
+  }
+  const prevByNum = new Map<number, RawRunner>();
+  for (const r of prev.runners) prevByNum.set(r.numPmu, r);
+  for (const rn of next.runners) {
+    const rp = prevByNum.get(rn.numPmu);
+    if (!rp) return true;
+    if (
+      Math.abs(rn.currentOdds - rp.currentOdds) > 0.005 ||
+      Math.abs(rn.morningOdds - rp.morningOdds) > 0.005 ||
+      Math.abs(rn.t30Odds - rp.t30Odds) > 0.005 ||
+      Math.abs(rn.t5Odds - rp.t5Odds) > 0.005 ||
+      Math.abs((rn.internetOdds ?? 0) - (rp.internetOdds ?? 0)) > 0.005 ||
+      Boolean(rn.grossePrise) !== Boolean(rp.grossePrise) ||
+      rn.finishPosition !== rp.finishPosition
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function syncPmuWithDataset(
@@ -326,6 +360,8 @@ export async function syncPmuWithDataset(
 
   let addedRaces = 0;
   let updatedRaces = 0;
+  let updatedPastRaces = 0;
+  let updatedTodayOddsRaces = 0;
   let newPastFinishes = 0;
   let newlyFinishedToday = 0;
   const touchedRacesForCache = new Map<string, RawRace>();
@@ -359,6 +395,7 @@ export async function syncPmuWithDataset(
           dataset.races.splice(i, 1);
           touchedRacesForCache.delete(r.raceKey);
           updatedRaces++;
+          updatedPastRaces++;
           pruned = true;
         }
       }
@@ -416,6 +453,8 @@ export async function syncPmuWithDataset(
           if (isEventRace !== existingRace.isEventRace) {
             existingRace.isEventRace = isEventRace;
             updatedRaces++;
+            if (isoDate < todayParis) updatedPastRaces++;
+            else updatedTodayOddsRaces++;
             touchedRacesForCache.set(raceKey, existingRace);
           }
           continue;
@@ -615,19 +654,25 @@ export async function syncPmuWithDataset(
       };
 
       if (existingIdx !== undefined && existingRace) {
-        if (!existingRace.isFinished && newRace.isFinished) {
+        const becameFinished = !existingRace.isFinished && newRace.isFinished;
+        if (becameFinished) {
           if (isoDate < todayParis) newPastFinishes++;
           else newlyFinishedToday++;
         }
-        dataset.races[existingIdx] = newRace;
-        updatedRaces++;
+        if (becameFinished || hasRawRaceChanged(existingRace, newRace)) {
+          dataset.races[existingIdx] = newRace;
+          updatedRaces++;
+          if (isoDate < todayParis || becameFinished) updatedPastRaces++;
+          else updatedTodayOddsRaces++;
+          touchedRacesForCache.set(raceKey, newRace);
+        }
       } else {
         dataset.races.push(newRace);
         raceIdxByKey.set(raceKey, dataset.races.length - 1);
         addedRaces++;
         if (isoDate < todayParis && newRace.isFinished) newPastFinishes++;
+        touchedRacesForCache.set(raceKey, newRace);
       }
-      touchedRacesForCache.set(raceKey, newRace);
     });
   }
 
@@ -639,6 +684,8 @@ export async function syncPmuWithDataset(
   return {
     addedRaces,
     updatedRaces,
+    updatedPastRaces,
+    updatedTodayOddsRaces,
     newPastFinishes,
     newlyFinishedToday,
     syncedDates,
@@ -649,12 +696,13 @@ export async function syncPmuWithDataset(
 export interface LiveRaceSyncStatus {
   changed: boolean;
   newlyFinished: boolean;
+  bettingOpenOnPmu?: boolean | null;
 }
 
 export async function syncLiveOddsForRace(race: RawRace, persistCache = true): Promise<LiveRaceSyncStatus> {
   // Never modify anything once definitive arrival is locked
   if (race.isFinished) {
-    return { changed: false, newlyFinished: false };
+    return { changed: false, newlyFinished: false, bettingOpenOnPmu: false };
   }
   const ddmmyyyy = isoToPmuDate(race.raceDate);
   const startMs = Date.parse(race.startTime);
@@ -681,7 +729,7 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
     (p) => !String(p?.statut || '').toUpperCase().includes('NON_PARTANT'),
   );
   if (activeParticipants.length < 2) {
-    return { changed: false, newlyFinished: false };
+    return { changed: false, newlyFinished: false, bettingOpenOnPmu: null };
   }
 
   const minsToStart = Number.isFinite(startMs) ? (startMs - nowMs) / 60_000 : null;
@@ -698,7 +746,22 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
 
   const courseOrder = cJson ? flattenArrivee(cJson.ordreArrivee) : [];
   const courseStatut = String(cJson?.statut || '').trim().toUpperCase();
+  const categorieStatut = String(cJson?.categorieStatut || '').trim().toUpperCase();
   const courseFinished = isDefinitiveArrivalStatus(courseStatut, courseOrder);
+  const bettingOpenOnPmu: boolean | null = cJson
+    ? courseFinished ||
+      categorieStatut === 'COURSE' ||
+      categorieStatut === 'ARRIVEE' ||
+      categorieStatut === 'FIN_COURSE' ||
+      courseStatut.includes('COURSE') ||
+      courseStatut.includes('ARRIVEE') ||
+      courseStatut.includes('ANNUL') ||
+      courseStatut.includes('ARRETE')
+      ? false
+      : categorieStatut === 'A_PARTIR' || courseStatut === 'PROGRAMMEE'
+        ? true
+        : null
+    : null;
 
   const updatedRunners: RawRunner[] = [];
   if (activeByNum.size !== race.runners.length) oddsOrFieldsChanged = true;
@@ -774,7 +837,7 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
   }
 
   if (updatedRunners.length < 2) {
-    return { changed: false, newlyFinished: false };
+    return { changed: false, newlyFinished: false, bettingOpenOnPmu };
   }
 
   updatedRunners.sort((a, b) => a.numPmu - b.numPmu);
@@ -822,7 +885,11 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
     }
   }
 
-  return { changed: oddsOrFieldsChanged, newlyFinished: newlyFinished || orderUpdated };
+  return {
+    changed: oddsOrFieldsChanged,
+    newlyFinished: newlyFinished || orderUpdated,
+    bettingOpenOnPmu: nowFinished ? false : bettingOpenOnPmu,
+  };
 }
 
 export async function syncLiveOddsForTodayOpenRaces(dataset: LoadedDataset): Promise<{

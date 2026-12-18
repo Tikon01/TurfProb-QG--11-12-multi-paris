@@ -424,6 +424,10 @@ export interface SimulationBetsResponse {
     leadSeconds: number;
     lastCheckedAt: string | null;
     lastAutoPlacedAt: string | null;
+    lastExternalCronAt?: string | null;
+    cronConfigured?: boolean;
+    cronManagedByEnv?: boolean;
+    cronPathWithSecret?: string;
     autoPlacedTodayCount: number;
     maxDailyAutoStakeEur?: number;
     todayTotalStake?: number;
@@ -581,6 +585,19 @@ export async function sendTestPhoneNotification(
       body: JSON.stringify(topic !== undefined ? { topic } : {}),
     }),
   );
+}
+
+export async function rotateCronSecret(): Promise<{ ok: boolean; cronPathWithSecret: string }> {
+  return handleJson(await apiFetch('/api/cron/rotate', { method: 'POST' }));
+}
+
+export async function runCronTickNow(): Promise<{
+  ok: boolean;
+  checkedAt: string | null;
+  lastSyncedAt: string | null;
+  simulation: SimulationBetsResponse;
+}> {
+  return handleJson(await apiFetch('/api/cron/run-now', { method: 'POST' }));
 }
 
 export async function fetchWebPushPublicKey(): Promise<{
