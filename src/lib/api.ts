@@ -178,6 +178,13 @@ async function emitSimulationMutation(ev: SimulationMutationEvent): Promise<void
   }
 }
 
+export async function notifyCloudBetsSynced(
+  bets: SimulationBet[],
+  lastResetAt?: string | null,
+): Promise<void> {
+  await emitSimulationMutation({ type: 'SYNC_BETS', bets, lastResetAt });
+}
+
 export function setAuthToken(token: string | null): void {
   authToken = token;
 }
@@ -312,6 +319,8 @@ export async function fetchHealth(): Promise<{
   autoValidatePreStart?: boolean;
   autoValidateLeadSeconds?: number;
   betsCount?: number;
+  lastAutoBetPlacedAt?: string | null;
+  lastExternalCronAt?: string | null;
 }> {
   return handleJson(await fetch('/api/health'));
 }
@@ -452,6 +461,13 @@ export interface SimulationBetsResponse {
     telegramBotTokenMasked?: string;
     telegramChatId?: string;
     lastNotifiedAt?: string | null;
+    lastPreStartEvent?: {
+      at: string;
+      raceKey: string;
+      hippodrome: string;
+      status: 'PLACED' | 'NO_TICKETS' | 'LOSS_LIMIT' | 'DAILY_CAP' | 'BUDGET_OR_DUP';
+      detail: string;
+    } | null;
   };
 }
 

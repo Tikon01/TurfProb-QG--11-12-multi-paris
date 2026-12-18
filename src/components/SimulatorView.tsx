@@ -51,6 +51,7 @@ import {
   loadLocalDeletedBetIds,
   loadLocalSimResetAt,
   loadLocalSimulationBets,
+  notifyCloudBetsSynced,
   placeAllRecommendedBets,
   placeRecommendedBetsForRace,
   placeScenarioInSimulation,
@@ -648,10 +649,15 @@ export function SimulatorView({
               cleanBets.length === effectiveSimRes.bets.length
                 ? effectiveSimRes
                 : { ...effectiveSimRes, bets: cleanBets };
+            const localIdSet = new Set(eligibleLocal.map((b) => b.id));
+            const serverHasUnseenBets = cleanRes.bets.some((b) => !localIdSet.has(b.id));
             saveLocalSimulationBets(
               cleanRes.bets,
               cleanRes.lastResetAt ?? effectiveResetIso,
             );
+            if (serverHasUnseenBets) {
+              void notifyCloudBetsSynced(cleanRes.bets, cleanRes.lastResetAt ?? effectiveResetIso);
+            }
             setSimData(cleanRes);
           }
         }
@@ -2707,6 +2713,32 @@ export function SimulatorView({
               </button>
             </div>
           </div>
+
+          {autoBetEnabled && (simData.autoBetting?.lastPreStartEvent || !externalCronAlive) && (
+            <div className="px-6 py-2 border-t border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              {simData.autoBetting?.lastPreStartEvent ? (
+                <span
+                  className={
+                    simData.autoBetting.lastPreStartEvent.status === 'PLACED'
+                      ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }
+                >
+                  Dernier contrôle pré-départ ({fmtLastSync(simData.autoBetting.lastPreStartEvent.at)}) :{' '}
+                  <strong>{simData.autoBetting.lastPreStartEvent.raceKey}</strong> ({simData.autoBetting.lastPreStartEvent.hippodrome}) — {simData.autoBetting.lastPreStartEvent.detail}
+                </span>
+              ) : (
+                <span className="text-slate-500 dark:text-slate-400">
+                  En attente du prochain contrôle dans la fenêtre pré-départ ({leadSecDraft} s)
+                </span>
+              )}
+              {!externalCronAlive && (
+                <span className="text-amber-800 dark:text-amber-300 font-medium">
+                  Cron 24h/24 inactif : sans ping externe cron-job.org sur l’URL publiée, le serveur se met en veille dès que l’onglet est fermé.
+                </span>
+              )}
+            </div>
+          )}
 
           {cronPanelOpen && (
             <div className="px-6 py-3.5 border-t border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/90 space-y-2.5">

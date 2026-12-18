@@ -32,6 +32,7 @@ import {
   loadLocalSimResetAt,
   loadLocalSimulationBets,
   logoutSession,
+  notifyCloudBetsSynced,
   onAuthUnauthorized,
   onSimulationMutation,
   recalibrateEngine,
@@ -114,6 +115,7 @@ export default function App() {
   const cloudInitializedUidRef = useRef<string | null>(null);
   const summaryRef = useRef<TrackRecordSummary | null>(null);
   const resyncingAfterRestartRef = useRef(false);
+  const lastSeenServerAutoBetAtRef = useRef<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [summary, setSummary] = useState<TrackRecordSummary | null>(null);
@@ -620,8 +622,14 @@ export default function App() {
         });
         const needsBetsRestore =
           typeof health.betsCount === 'number' && eligibleLocalBets.length > health.betsCount;
+        const serverHasNewBets =
+          (typeof health.betsCount === 'number' && health.betsCount > eligibleLocalBets.length) ||
+          Boolean(
+            health.lastAutoBetPlacedAt &&
+              health.lastAutoBetPlacedAt !== lastSeenServerAutoBetAtRef.current,
+          );
 
-        if ((needsConfigRestore || needsBetsRestore) && !resyncingAfterRestartRef.current) {
+        if ((needsConfigRestore || needsBetsRestore || serverHasNewBets) && !resyncingAfterRestartRef.current) {
           resyncingAfterRestartRef.current = true;
           try {
             if (needsConfigRestore && savedCfg) {
@@ -650,7 +658,7 @@ export default function App() {
                 }
               }
             }
-            if (needsBetsRestore) {
+            if (needsBetsRestore || serverHasNewBets) {
               const sim = await fetchSimulationBets(false);
               if (Array.isArray(sim.deletedBetIds) && sim.deletedBetIds.length > 0) {
                 recordLocalDeletedBetIds(sim.deletedBetIds);
@@ -666,9 +674,16 @@ export default function App() {
               if (effectiveResetIso) {
                 saveLocalSimResetAt(effectiveResetIso);
               }
-              const serverIds = new Set(sim.bets.map((b) => b.id));
+              const filteredServerBets = sim.bets.filter((b) => {
+                if (latestDeletedIds.has(b.id)) return false;
+                if (effectiveResetMs > 0 && (!b.createdAt || Date.parse(b.createdAt) <= effectiveResetMs)) {
+                  return false;
+                }
+                return true;
+              });
+              const serverIds = new Set(filteredServerBets.map((b) => b.id));
               const serverSigs = new Set(
-                sim.bets.map((b) => getBetSelectionSignature(b, b.betFormat, b.selection)),
+                filteredServerBets.map((b) => getBetSelectionSignature(b, b.betFormat, b.selection)),
               );
               const missing = eligibleLocalBets.filter((b) => {
                 if (latestDeletedIds.has(b.id)) return false;
@@ -682,12 +697,20 @@ export default function App() {
                 return true;
               });
               if (missing.length > 0) {
-                const restored = await restoreSimulationBets([...sim.bets, ...missing], effectiveResetIso);
-                saveLocalSimulationBets(
-                  restored.bets.filter((b) => !latestDeletedIds.has(b.id)),
-                  restored.lastResetAt ?? effectiveResetIso,
+                const restored = await restoreSimulationBets(
+                  [...filteredServerBets, ...missing],
+                  effectiveResetIso,
                 );
+                const cleanRestored = restored.bets.filter((b) => !latestDeletedIds.has(b.id));
+                const restoredResetIso = restored.lastResetAt ?? effectiveResetIso;
+                saveLocalSimulationBets(cleanRestored, restoredResetIso);
+                await notifyCloudBetsSynced(cleanRestored, restoredResetIso);
+              } else {
+                const finalResetIso = sim.lastResetAt ?? effectiveResetIso;
+                saveLocalSimulationBets(filteredServerBets, finalResetIso);
+                await notifyCloudBetsSynced(filteredServerBets, finalResetIso);
               }
+              lastSeenServerAutoBetAtRef.current = health.lastAutoBetPlacedAt ?? null;
             }
             if (active) {
               setSyncVersion((v) => v + 1);
@@ -697,6 +720,8 @@ export default function App() {
           } finally {
             resyncingAfterRestartRef.current = false;
           }
+        } else if (health.lastAutoBetPlacedAt !== undefined) {
+          lastSeenServerAutoBetAtRef.current = health.lastAutoBetPlacedAt ?? null;
         }
       } catch {
         // ignore transient keepalive error

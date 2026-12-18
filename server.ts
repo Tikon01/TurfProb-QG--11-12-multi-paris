@@ -369,6 +369,14 @@ let activeLiveOddsPromise: Promise<void> | null = null;
 let pendingTrackRecordRecalibration = false;
 const lastRaceLiveFetchMs = new Map<number, number>();
 const loggedPreStartSkipReasons = new Set<string>();
+interface PreStartDiagnosticEvent {
+  at: string;
+  raceKey: string;
+  hippodrome: string;
+  status: 'PLACED' | 'NO_TICKETS' | 'LOSS_LIMIT' | 'DAILY_CAP' | 'BUDGET_OR_DUP';
+  detail: string;
+}
+let lastPreStartEvent: PreStartDiagnosticEvent | null = null;
 
 function sanitizeNtfyTopic(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -1354,21 +1362,24 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
             const startMs = Date.parse(r.startTime);
             if (!Number.isFinite(startMs)) return false;
             const diffMs = startMs - refMs;
-            // Generous pre-filter for delayed PMU starts (-45s) or slight start shifts (+45s)
-            return diffMs >= -45_000 && diffMs <= leadMs + 45_000;
+            // Pre-filter up to 3 min after scheduled start (delayed PMU starts) and leadMs + 45s ahead
+            return diffMs >= -180_000 && diffMs <= leadMs + 45_000;
           })
           .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
 
       let candidates = findCandidates(nowMs);
       if (candidates.length === 0) return;
 
-      // When triggered by a 1-min external cron just before entering [0, leadSec] (within 14s of window edge),
+      let cronWaitUsedMs = 0;
+
+      // When triggered by a 1-min external cron shortly before entering [0, leadSec] (within 24s of window edge),
       // wait briefly inside the cron request so a 60s tick boundary never misses the bet window completely.
       if (options.waitInsideCron) {
         const firstStartMs = Date.parse(candidates[0].startTime);
         const diffToFirst = firstStartMs - Date.now();
-        if (diffToFirst > leadMs && diffToFirst <= leadMs + 14_000) {
-          const waitMs = Math.min(14_500, Math.max(250, diffToFirst - leadMs + 300));
+        if (diffToFirst > leadMs && diffToFirst <= leadMs + 24_000) {
+          const waitMs = Math.min(24_500, Math.max(250, diffToFirst - leadMs + 350));
+          cronWaitUsedMs += waitMs;
           await new Promise((resolve) => setTimeout(resolve, waitMs));
           lastAutoBetCheckedAt = new Date().toISOString();
           candidates = findCandidates(Date.now());
@@ -1409,9 +1420,16 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
         if (!Number.isFinite(freshStartMs)) continue;
         let freshDiffMs = freshStartMs - freshNowMs;
 
-        // If external cron arrived seconds before entering the window after PMU live sync, pause briefly up to 14s
-        if (options.waitInsideCron && freshDiffMs > leadMs && freshDiffMs <= leadMs + 14_000) {
-          const waitMs = Math.min(14_500, Math.max(250, freshDiffMs - leadMs + 300));
+        // If external cron arrived seconds before entering the window after PMU live sync, pause briefly within budget
+        const remainingCronBudgetMs = Math.max(0, 24_500 - cronWaitUsedMs);
+        if (
+          options.waitInsideCron &&
+          remainingCronBudgetMs >= 500 &&
+          freshDiffMs > leadMs &&
+          freshDiffMs <= leadMs + Math.min(24_000, remainingCronBudgetMs)
+        ) {
+          const waitMs = Math.min(remainingCronBudgetMs, Math.max(250, freshDiffMs - leadMs + 350));
+          cronWaitUsedMs += waitMs;
           await new Promise((resolve) => setTimeout(resolve, waitMs));
           try {
             const recheck = await syncLiveOddsForRace(raw, true);
@@ -1448,12 +1466,12 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
           getRaceBettingStatus(freshDetail, freshNowMs).allowed;
 
         // Delayed PMU start / 1-min-cron jitter rescue: if PMU still reports betting open ('A_PARTIR')
-        // or if scheduled start passed by <= 12s without PMU marking 'COURSE'/'ARRIVEE' yet
+        // up to 3 min past scheduled start, or up to 25s past if PMU status endpoint was transiently unavailable
         const inDelayedStartRescue =
           freshDiffMs <= 0 &&
-          freshDiffMs >= -45_000 &&
+          freshDiffMs >= -180_000 &&
           !freshDetail.isFinished &&
-          (bettingOpenOnPmu === true || (bettingOpenOnPmu === null && freshDiffMs >= -12_000));
+          (bettingOpenOnPmu === true || (bettingOpenOnPmu === null && freshDiffMs >= -25_000));
 
         if (!inNormalWindow && !inDelayedStartRescue) {
           continue;
@@ -1473,14 +1491,14 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
         const placed = placeRecommendedTicketsForRaceInternal(freshDetail, {
           autoPlaced: true,
           allowPartialBudget: true,
-          allowDelayedPmuStart: inDelayedStartRescue,
+          allowDelayedPmuStart: inDelayedStartRescue || freshDiffMs <= 5_000,
         });
 
         if (placed.placedCount === 0) {
           const lossState = evaluateLossLimitState();
           const maxDailyAutoEur = Math.max(0, currentConfig.maxDailyAutoStakeEur ?? 0);
           const todayAutoStake = getTodayAutoSimStake();
-          const reasonCode =
+          const reasonCode: PreStartDiagnosticEvent['status'] =
             freshDetail.tickets.length === 0
               ? 'NO_TICKETS'
               : lossState.limitPct > 0 && lossState.locked
@@ -1488,6 +1506,21 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
                 : maxDailyAutoEur > 0 && todayAutoStake >= maxDailyAutoEur - 0.001
                   ? 'DAILY_CAP'
                   : 'BUDGET_OR_DUP';
+          const reasonDetail =
+            reasonCode === 'NO_TICKETS'
+              ? `Aucun ticket EV+ lors du contrôle T-${remainingSec}s`
+              : reasonCode === 'LOSS_LIMIT'
+                ? `Seuil de perte auto atteint (${lossState.currentLossEur.toFixed(2)} €)`
+                : reasonCode === 'DAILY_CAP'
+                  ? `Plafond quotidien atteint (${todayAutoStake.toFixed(0)}/${maxDailyAutoEur.toFixed(0)} €)`
+                  : 'Solde insuffisant ou pari déjà présent';
+          lastPreStartEvent = {
+            at: new Date().toISOString(),
+            raceKey: freshDetail.raceKey,
+            hippodrome: freshDetail.hippodrome,
+            status: reasonCode,
+            detail: reasonDetail,
+          };
           const logKey = `${normalizedRaceKey}|${reasonCode}`;
           if (!loggedPreStartSkipReasons.has(logKey)) {
             loggedPreStartSkipReasons.add(logKey);
@@ -1498,7 +1531,15 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
           continue;
         }
 
-        lastAutoBetPlacedAt = new Date().toISOString();
+        const nowPlacedIso = new Date().toISOString();
+        lastAutoBetPlacedAt = nowPlacedIso;
+        lastPreStartEvent = {
+          at: nowPlacedIso,
+          raceKey: freshDetail.raceKey,
+          hippodrome: freshDetail.hippodrome,
+          status: 'PLACED',
+          detail: `${placed.placedCount} ticket(s) (${placed.totalStakePlaced.toFixed(2)} €) validé(s) à T-${remainingSec}s`,
+        };
         console.log(
           `[TurfProb RV] Auto-validation T-${remainingSec}s on ${freshDetail.raceKey} (${freshDetail.hippodrome}): ${placed.placedCount} ticket(s), ${placed.totalStakePlaced} €`,
         );
@@ -2204,6 +2245,8 @@ async function startServer() {
       autoValidatePreStart: currentConfig.autoValidatePreStart !== false,
       autoValidateLeadSeconds: getEffectiveLeadSeconds(),
       betsCount: simulationBets.length,
+      lastAutoBetPlacedAt,
+      lastExternalCronAt,
     });
   });
 
@@ -2232,14 +2275,28 @@ async function startServer() {
     const dayRolledOver = parisToday !== lastCalibratedParisDate;
     const lastFullMs = lastSyncedAt ? Date.parse(lastSyncedAt) : 0;
     const syncAgeMs = Number.isFinite(lastFullMs) && lastFullMs > 0 ? Date.now() - lastFullMs : Infinity;
+    const hasTodayRaces = Boolean(dataset && dataset.races.some((r) => r.raceDate === parisToday));
 
-    if (dayRolledOver || syncAgeMs > 4 * 60_000) {
-      await syncPmuAndRecalibrate({ force: dayRolledOver });
-    } else if (syncAgeMs > 18_000) {
-      await refreshTodayOpenOddsBackground();
+    if (!dayRolledOver && hasTodayRaces) {
+      // Check imminent pre-start races FIRST so cold wake-ups or 5-min syncs never exceed cron timeout or miss startTime
+      await runAutoValidatePreStartTick({ waitInsideCron: true });
+      if (syncAgeMs > 4 * 60_000) {
+        void syncPmuAndRecalibrate({ force: false }).then(() => {
+          void runAutoValidatePreStartTick({ waitInsideCron: false });
+        });
+      } else if (syncAgeMs > 18_000) {
+        void refreshTodayOpenOddsBackground().then(() => {
+          void runAutoValidatePreStartTick({ waitInsideCron: false });
+        });
+      }
+    } else {
+      if (dayRolledOver || syncAgeMs > 4 * 60_000) {
+        await syncPmuAndRecalibrate({ force: dayRolledOver });
+      } else if (syncAgeMs > 18_000) {
+        await refreshTodayOpenOddsBackground();
+      }
+      await runAutoValidatePreStartTick({ waitInsideCron: true });
     }
-
-    await runAutoValidatePreStartTick({ waitInsideCron: true });
 
     const autoPlacedTodayCount = simulationBets.filter(
       (bet) => bet.autoPlaced && bet.raceDate === parisToday,
@@ -2252,6 +2309,7 @@ async function startServer() {
       lastSyncedAt,
       lastExternalCronAt,
       autoPlacedTodayCount,
+      lastPreStartEvent,
     });
   });
 
@@ -2727,6 +2785,7 @@ async function startServer() {
           ? ''
           : telegramConfig.chatId,
         lastNotifiedAt,
+        lastPreStartEvent,
       },
     };
   }
@@ -3723,6 +3782,7 @@ async function startServer() {
     notifiedBetIds.clear();
     inFlightNotifiedKeys.clear();
     lastAutoBetPlacedAt = null;
+    lastPreStartEvent = null;
     lastSimResetAt = new Date(effectiveResetMs).toISOString();
     lossLimitLocked = false;
     lossLimitBaselineBankroll = STARTING_SIM_BANKROLL;
