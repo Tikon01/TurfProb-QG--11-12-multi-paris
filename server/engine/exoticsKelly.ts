@@ -14,7 +14,13 @@ import {
   validatePmuBet,
   type PmuRuleSpec,
 } from '../../src/lib/pmuRules.ts';
+import type { LivePoolCombis, RawRaceRealPayouts } from './csvLoader.ts';
 import { getOddsBracket } from './calibration.ts';
+
+export interface TicketPoolContext {
+  livePoolCombis?: LivePoolCombis;
+  realPayouts?: RawRaceRealPayouts;
+}
 
 export type FormatSpec = PmuRuleSpec;
 
@@ -191,6 +197,106 @@ export function estimatePmuPlaceOdds(marketPlaceProb: number, currentWinOdds: nu
   return Number(Math.min(Math.max(1.1, blended), Math.max(1.3, currentWinOdds * 0.52 + 0.65)).toFixed(2));
 }
 
+function sortedNumKey(nums: number[]): string {
+  return [...nums].sort((a, b) => a - b).join('-');
+}
+
+export function resolveRealPayoutReturn(
+  format: BetFormat,
+  selection: number[],
+  stake: number,
+  officialOrder: number[],
+  runnersCount: number,
+  realPayouts?: RawRaceRealPayouts,
+): number | null {
+  if (!realPayouts || officialOrder.length === 0 || stake <= 0) return null;
+  const spec = FORMAT_SPECS[format];
+  if (!spec) return null;
+
+  if (format === 'SIMPLE_GAGNANT') {
+    const mult = realPayouts.simpleGagnant?.[String(selection[0])];
+    return mult && mult >= 1 ? Number((stake * mult).toFixed(2)) : null;
+  }
+  if (format === 'SIMPLE_PLACE') {
+    const mult = realPayouts.simplePlace?.[String(selection[0])];
+    return mult && mult >= 1 ? Number((stake * mult).toFixed(2)) : null;
+  }
+
+  const combis =
+    format === 'MULTI'
+      ? 1
+      : format === 'COUPLE_ORDRE' || format === 'TRIO_ORDRE'
+        ? 1
+        : selection.length <= spec.selectionSize
+          ? 1
+          : (() => {
+              let r = 1;
+              for (let i = 1; i <= spec.selectionSize; i++) {
+                r = (r * (selection.length - spec.selectionSize + i)) / i;
+              }
+              return Math.max(1, Math.round(r));
+            })();
+  const unitStake = stake / Math.max(1, combis);
+
+  if (format === 'COUPLE_GAGNANT') {
+    const mult = realPayouts.coupleGagnant?.[sortedNumKey(officialOrder.slice(0, 2))];
+    return mult && mult >= 1 ? Number((unitStake * mult).toFixed(2)) : null;
+  }
+  if (format === 'COUPLE_ORDRE') {
+    const mult = realPayouts.coupleOrdre?.[officialOrder.slice(0, 2).join('-')];
+    return mult && mult >= 1 ? Number((unitStake * mult).toFixed(2)) : null;
+  }
+  if (format === 'COUPLE_PLACE' && realPayouts.couplePlace) {
+    const top3 = officialOrder.slice(0, 3);
+    const hitInSel = top3.filter((n) => selection.includes(n));
+    if (hitInSel.length < 2) return null;
+    let total = 0;
+    let foundAll = true;
+    for (let a = 0; a < hitInSel.length; a++) {
+      for (let b = a + 1; b < hitInSel.length; b++) {
+        const mult = realPayouts.couplePlace[sortedNumKey([hitInSel[a], hitInSel[b]])];
+        if (!mult || mult < 1) foundAll = false;
+        else total += unitStake * mult;
+      }
+    }
+    return foundAll && total > 0 ? Number(total.toFixed(2)) : null;
+  }
+  if (format === 'DEUX_SUR_QUATRE' && realPayouts.deuxSurQuatre && realPayouts.deuxSurQuatre >= 1) {
+    const top4 = officialOrder.slice(0, 4);
+    const k = top4.filter((n) => selection.includes(n)).length;
+    if (k < 2) return null;
+    const winningPairs = (k * (k - 1)) / 2;
+    return Number((winningPairs * unitStake * realPayouts.deuxSurQuatre).toFixed(2));
+  }
+  if (format === 'TRIO') {
+    const mult = realPayouts.trio?.[sortedNumKey(officialOrder.slice(0, 3))];
+    return mult && mult >= 1 ? Number((unitStake * mult).toFixed(2)) : null;
+  }
+  if (format === 'TRIO_ORDRE') {
+    const mult = realPayouts.trioOrdre?.[officialOrder.slice(0, 3).join('-')];
+    return mult && mult >= 1 ? Number((unitStake * mult).toFixed(2)) : null;
+  }
+  if (format === 'MULTI') {
+    const mult = realPayouts.multi?.[String(selection.length)];
+    return mult && mult >= 1 ? Number((stake * mult).toFixed(2)) : null;
+  }
+  if (format === 'PICK5' && realPayouts.pick5 && realPayouts.pick5 >= 1) {
+    const top5 = officialOrder.slice(0, 5);
+    const exactAll = top5.length === 5 && top5.every((n, idx) => selection[idx] === n);
+    if (!exactAll) return Number((unitStake * realPayouts.pick5).toFixed(2));
+  }
+  if (format === 'QUINTE' && realPayouts.quinteDesordre && realPayouts.quinteDesordre >= 1) {
+    const top5 = officialOrder.slice(0, 5);
+    const all5 = top5.length === 5 && top5.every((n) => selection.includes(n));
+    const exactAll = all5 && top5.every((n, idx) => selection[idx] === n);
+    if (all5 && !exactAll) {
+      return Number((unitStake * realPayouts.quinteDesordre).toFixed(2));
+    }
+  }
+  void runnersCount;
+  return null;
+}
+
 export function computeFractionalKellyStake(
   modelProb: number,
   estOdds: number,
@@ -314,12 +420,16 @@ export function buildMultiBetTickets(
   discipline?: Discipline,
   adaptivePolicy?: AdaptiveBettingPolicy,
   readabilityScore = 55,
+  poolContext?: TicketPoolContext,
 ): RecommendedTicket[] {
   const n = runners.length;
   const effectiveRunnersCount = runnersCount > 0 ? Math.min(runnersCount, n) : n;
   if (effectiveRunnersCount < 2) return [];
   const userStakeScale = getStakeScaleMultiplier(config);
   if (userStakeScale <= 0) return [];
+  const highHitPriorityOnOpen =
+    config.prioritizeHighHitFormats !== false &&
+    (readabilityScore < 52 || effectiveRunnersCount >= 13);
 
   const openness = getOpennessRatio(config);
   const userMinBetProb = Math.max(
@@ -446,7 +556,18 @@ export function buildMultiBetTickets(
       isFinished && officialOrder.length > 0
         ? checkTicketHit(format, selection, officialOrder, effectiveRunnersCount, isEventRace)
         : null;
-    const payoutReturn = isHit ? Number((stake * estOdds).toFixed(2)) : 0;
+    const realReturn =
+      isHit && poolContext?.realPayouts
+        ? resolveRealPayoutReturn(
+            format,
+            selection,
+            stake,
+            officialOrder,
+            effectiveRunnersCount,
+            poolContext.realPayouts,
+          )
+        : null;
+    const payoutReturn = isHit ? (realReturn ?? Number((stake * estOdds).toFixed(2))) : 0;
     const netProfit = isHit !== null ? Number((payoutReturn - stake).toFixed(2)) : 0;
 
     tickets.push({
@@ -468,13 +589,16 @@ export function buildMultiBetTickets(
     return true;
   };
 
-  // 1. SIMPLE GAGNANT — unlock solid zone (2.0–3.2) & trap guards
+  // 1. SIMPLE GAGNANT — unlock solid zone (2.0–3.2) & optionally prioritize Place/Exotics in open fields
   if (enabled.has('SIMPLE_GAGNANT') && effectiveRunnersCount >= FORMAT_SPECS.SIMPLE_GAGNANT.minRunners) {
-    const minOddsWin = lerp(3.1, 2.0, openness);
+    const minOddsWin = highHitPriorityOnOpen ? Math.max(lerp(3.1, 2.0, openness), 2.6) : lerp(3.1, 2.0, openness);
     const maxOddsWin = lerp(19.0, 26.0, openness);
     const strictGateOdds = lerp(3.4, 2.2, openness);
-    const minProbWin = Math.max(lerp(0.060, 0.042, openness), userMinBetProb);
-    const maxWinPerRace = openness >= 0.72 ? 2 : 1;
+    const minProbWin = Math.max(
+      lerp(0.060, 0.042, openness) + (highHitPriorityOnOpen ? 0.015 : 0),
+      userMinBetProb,
+    );
+    const maxWinPerRace = highHitPriorityOnOpen ? 1 : openness >= 0.72 ? 2 : 1;
 
     const candidates: Array<{ idx: number; score: number; baseReqEv: number }> = [];
     for (let i = 0; i < n; i++) {
@@ -515,7 +639,9 @@ export function buildMultiBetTickets(
         r.currentOdds < 6.0
           ? Math.max(config.minEvWin + 0.05, 0.14)
           : Math.max(config.minEvWin + 0.03, 0.11);
-      const baseReqEv = elasticMinEv(strictReqEv, config.minEvWin, Math.min(config.minEvWin, 0.035), openness);
+      const baseReqEv =
+        elasticMinEv(strictReqEv, config.minEvWin, Math.min(config.minEvWin, 0.035), openness) +
+        (highHitPriorityOnOpen ? 0.045 : 0);
       const requiredEv = baseReqEv + adj.evPenalty + (isFormlessSteamer ? 0.06 : 0);
       if (ev >= requiredEv && winProbs[i] >= minProbWin) {
         const consensusBoost = 0.72 + 0.006 * consensus;
@@ -556,7 +682,7 @@ export function buildMultiBetTickets(
     const minEstPlaceOdds = lerp(1.52, 1.30, openness);
     const maxDaiPlace = lerp(0.26, 0.34, openness);
     const minProbPlace = Math.max(lerp(0.26, 0.19, openness), userMinBetProb);
-    const maxPlacePerRace = openness >= 0.40 ? 2 : 1;
+    const maxPlacePerRace = highHitPriorityOnOpen ? 2 : openness >= 0.40 ? 2 : 1;
 
     const candidates: Array<{ idx: number; score: number; baseReqEv: number }> = [];
     for (let i = 0; i < n; i++) {
@@ -599,9 +725,13 @@ export function buildMultiBetTickets(
             ? Math.max(config.minEvPlace + 0.04, 0.105)
             : Math.max(config.minEvPlace + 0.03, 0.095);
       const sameRunnerAlreadyBacked = selectedWinRunnerNums.has(r.numPmu);
-      const baseReqEv =
+      const openPriorityBoost = highHitPriorityOnOpen ? -0.015 : 0;
+      const baseReqEv = Math.max(
+        0.02,
         elasticMinEv(strictReqEv, config.minEvPlace, Math.min(config.minEvPlace, 0.025), openness) +
-        (sameRunnerAlreadyBacked ? lerp(0.035, 0.008, openness) : 0);
+          (sameRunnerAlreadyBacked ? lerp(0.035, 0.008, openness) : 0) +
+          openPriorityBoost,
+      );
       const requiredEv = baseReqEv + adj.evPenalty;
       if (ev >= requiredEv && rawPlace[i] >= minProbPlace) {
         const consensusBoost = 0.70 + 0.006 * consensus;
@@ -661,7 +791,7 @@ export function buildMultiBetTickets(
     .slice(0, 2)
     .map((x) => x.i);
 
-  // 3. COUPLE GAGNANT — tighter hit-rate floor to avoid 5% lottery dilution
+  // 3. COUPLE GAGNANT — tighter hit-rate floor to avoid 5% lottery dilution + live PMU pool blending
   if (enabled.has('COUPLE_GAGNANT') && effectiveRunnersCount >= FORMAT_SPECS.COUPLE_GAGNANT.minRunners && topByPlace.length >= 2) {
     const spec = FORMAT_SPECS.COUPLE_GAGNANT;
     const minEvCg = elasticMinEv(
@@ -676,6 +806,8 @@ export function buildMultiBetTickets(
         ? Array.from(new Set([...topByPlace.slice(0, 6), ...valueRunners]))
         : topByPlace.slice(0, 5);
     const maxCgTickets = openness >= 0.75 ? 2 : 1;
+    const liveCgMap = poolContext?.livePoolCombis?.coupleGagnant;
+    const liveCgWeight = Math.min(0.75, ((poolContext?.livePoolCombis?.coupleGagnantTotalEur ?? 0) / 3000));
 
     const cgCandidates: Array<{ pair: [number, number]; prob: number; odds: number; score: number }> = [];
     for (let a = 0; a < poolCg.length; a++) {
@@ -683,7 +815,12 @@ export function buildMultiBetTickets(
         const pair: [number, number] = [poolCg[a], poolCg[b]];
         const mProb = unorderedTopKProb(pair, winProbs, placeStrengths, 2);
         const mktP = unorderedTopKProb(pair, mktWin, mktPlaceStrengths, 2);
-        const estOdds = Math.min(100, Math.max(2.2, (1 - spec.takeoutRate) / Math.max(0.005, mktP)));
+        const theoOdds = Math.min(100, Math.max(2.2, (1 - spec.takeoutRate) / Math.max(0.005, mktP)));
+        const poolOdds = liveCgMap?.[sortedNumKey([runners[pair[0]].numPmu, runners[pair[1]].numPmu])];
+        const estOdds =
+          poolOdds && liveCgWeight > 0.15
+            ? Number((liveCgWeight * poolOdds + (1 - liveCgWeight) * theoOdds).toFixed(2))
+            : theoOdds;
         const ev = mProb * estOdds - 1;
         const score = ev / Math.sqrt(Math.max(2.0, estOdds));
         if (ev > minEvCg && mProb >= minProbCg && avgConsensusOf(pair) >= lerp(48, 38, openness)) {
@@ -699,21 +836,26 @@ export function buildMultiBetTickets(
     }
   }
 
-  // 4. COUPLE PLACE — highest historical ROI (+73%): unlock up to 3 pairs when openness opens
+  // 4. COUPLE PLACE — highest historical ROI (+73%): unlock up to 3 pairs when openness opens or high-hit mode active
   if (enabled.has('COUPLE_PLACE') && effectiveRunnersCount >= FORMAT_SPECS.COUPLE_PLACE.minRunners && topByPlace.length >= 2) {
     const spec = FORMAT_SPECS.COUPLE_PLACE;
-    const minEvCp = elasticMinEv(
-      Math.max(config.minEvExotic, 0.16),
-      Math.max(config.minEvExotic * 0.78, 0.09),
-      Math.min(config.minEvExotic, 0.035),
-      openness,
+    const minEvCp = Math.max(
+      0.02,
+      elasticMinEv(
+        Math.max(config.minEvExotic, 0.16),
+        Math.max(config.minEvExotic * 0.78, 0.09),
+        Math.min(config.minEvExotic, 0.035),
+        openness,
+      ) - (highHitPriorityOnOpen ? 0.015 : 0),
     );
     const minProbCp = Math.max(lerp(0.095, 0.028, openness), userMinBetProb);
     const poolCp =
-      openness >= 0.35
+      openness >= 0.35 || highHitPriorityOnOpen
         ? Array.from(new Set([...topByPlace.slice(0, 8), ...valueRunners]))
         : topByPlace.slice(0, 6);
-    const maxCpTickets = openness >= 0.75 ? 3 : openness >= 0.35 ? 2 : 1;
+    const maxCpTickets = highHitPriorityOnOpen || openness >= 0.75 ? 3 : openness >= 0.35 ? 2 : 1;
+    const liveCpMap = poolContext?.livePoolCombis?.couplePlace;
+    const liveCpWeight = Math.min(0.75, ((poolContext?.livePoolCombis?.couplePlaceTotalEur ?? 0) / 3000));
 
     const cpCandidates: Array<{ pair: [number, number]; prob: number; odds: number; score: number }> = [];
     for (let a = 0; a < poolCp.length; a++) {
@@ -721,7 +863,12 @@ export function buildMultiBetTickets(
         const pair: [number, number] = [poolCp[a], poolCp[b]];
         const mProb = unorderedTopKProb(pair, winProbs, placeStrengths, 3);
         const mktP = unorderedTopKProb(pair, mktWin, mktPlaceStrengths, 3);
-        const estOdds = Math.min(45, Math.max(1.8, (1 - spec.takeoutRate) / Math.max(0.012, mktP)));
+        const theoOdds = Math.min(45, Math.max(1.8, (1 - spec.takeoutRate) / Math.max(0.012, mktP)));
+        const poolOdds = liveCpMap?.[sortedNumKey([runners[pair[0]].numPmu, runners[pair[1]].numPmu])];
+        const estOdds =
+          poolOdds && liveCpWeight > 0.15
+            ? Number((liveCpWeight * poolOdds + (1 - liveCpWeight) * theoOdds).toFixed(2))
+            : theoOdds;
         const ev = mProb * estOdds - 1;
         const score = ev / Math.sqrt(Math.max(1.8, estOdds));
         if (ev > minEvCp && mProb >= minProbCp) {
@@ -737,19 +884,24 @@ export function buildMultiBetTickets(
     }
   }
 
-  // 5. 2sur4 — strong historical ROI (+52%): scan top 8 + value contenders, allow up to 3 pairs when openness opens
+  // 5. 2sur4 — strong historical ROI (+52%): scan top 8 + value contenders, allow up to 3 pairs
   if (enabled.has('DEUX_SUR_QUATRE') && effectiveRunnersCount >= FORMAT_SPECS.DEUX_SUR_QUATRE.minRunners && topByPlace.length >= 2) {
     const pool2s4 = Array.from(
-      new Set([...topByPlace.slice(0, openness >= 0.45 ? 8 : 7), ...valueRunners]),
+      new Set([...topByPlace.slice(0, openness >= 0.45 || highHitPriorityOnOpen ? 8 : 7), ...valueRunners]),
     );
-    const minEv2s4 = elasticMinEv(
-      Math.max(0.11, config.minEvExotic * 0.78),
-      Math.max(0.065, config.minEvExotic * 0.52),
-      Math.min(0.025, config.minEvExotic * 0.30),
-      openness,
+    const minEv2s4 = Math.max(
+      0.02,
+      elasticMinEv(
+        Math.max(0.11, config.minEvExotic * 0.78),
+        Math.max(0.065, config.minEvExotic * 0.52),
+        Math.min(0.025, config.minEvExotic * 0.30),
+        openness,
+      ) - (highHitPriorityOnOpen ? 0.012 : 0),
     );
     const minProb2s4 = Math.max(lerp(0.14, 0.036, openness), userMinBetProb);
-    const max2s4Tickets = openness >= 0.75 ? 3 : openness >= 0.35 ? 2 : 1;
+    const max2s4Tickets = highHitPriorityOnOpen || openness >= 0.75 ? 3 : openness >= 0.35 ? 2 : 1;
+    const live2s4Map = poolContext?.livePoolCombis?.deuxSurQuatre;
+    const live2s4Weight = Math.min(0.75, ((poolContext?.livePoolCombis?.deuxSurQuatreTotalEur ?? 0) / 3000));
 
     const spec = FORMAT_SPECS.DEUX_SUR_QUATRE;
     const candidates2s4: Array<{ pair: [number, number]; prob: number; odds: number; score: number }> = [];
@@ -758,7 +910,12 @@ export function buildMultiBetTickets(
         const pair: [number, number] = [pool2s4[a], pool2s4[b]];
         const mProb = unorderedTopKProb(pair, winProbs, placeStrengths, 4);
         const mktP = unorderedTopKProb(pair, mktWin, mktPlaceStrengths, 4);
-        const estOdds = Math.min(32, Math.max(1.6, (1 - spec.takeoutRate) / Math.max(0.018, mktP)));
+        const theoOdds = Math.min(32, Math.max(1.6, (1 - spec.takeoutRate) / Math.max(0.018, mktP)));
+        const poolOdds = live2s4Map?.[sortedNumKey([runners[pair[0]].numPmu, runners[pair[1]].numPmu])];
+        const estOdds =
+          poolOdds && live2s4Weight > 0.15
+            ? Number((live2s4Weight * poolOdds + (1 - live2s4Weight) * theoOdds).toFixed(2))
+            : theoOdds;
         const ev = mProb * estOdds - 1;
         const score = ev / Math.sqrt(Math.max(1.8, estOdds));
         if (ev > minEv2s4 && mProb >= minProb2s4) {
@@ -789,6 +946,8 @@ export function buildMultiBetTickets(
         ? Array.from(new Set([...topByPlace.slice(0, 6), ...valueRunners]))
         : topByPlace.slice(0, 3);
     const maxTrioTickets = openness >= 0.75 ? 2 : 1;
+    const liveTrioMap = poolContext?.livePoolCombis?.trio;
+    const liveTrioWeight = Math.min(0.75, ((poolContext?.livePoolCombis?.trioTotalEur ?? 0) / 3000));
 
     const trioCandidates: Array<{ tri: number[]; prob: number; odds: number; score: number }> = [];
     for (let a = 0; a < poolTrio.length; a++) {
@@ -797,7 +956,13 @@ export function buildMultiBetTickets(
           const tri = [poolTrio[a], poolTrio[b], poolTrio[c]];
           const mProb = unorderedTopKProb(tri, winProbs, placeStrengths, 3);
           const mktP = unorderedTopKProb(tri, mktWin, mktPlaceStrengths, 3);
-          const estOdds = Math.min(280, Math.max(4.5, (1 - spec.takeoutRate) / Math.max(0.0025, mktP)));
+          const theoOdds = Math.min(280, Math.max(4.5, (1 - spec.takeoutRate) / Math.max(0.0025, mktP)));
+          const poolOdds =
+            liveTrioMap?.[sortedNumKey([runners[tri[0]].numPmu, runners[tri[1]].numPmu, runners[tri[2]].numPmu])];
+          const estOdds =
+            poolOdds && liveTrioWeight > 0.15
+              ? Number((liveTrioWeight * poolOdds + (1 - liveTrioWeight) * theoOdds).toFixed(2))
+              : theoOdds;
           const ev = mProb * estOdds - 1;
           const score = ev / Math.sqrt(Math.max(4.0, estOdds));
           if (ev >= minEvTrio && mProb >= minProbTrio) {

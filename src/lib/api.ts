@@ -60,6 +60,10 @@ export const FEATURE_LABELS_FR: Record<string, string> = {
   fieldFormRankDiff: 'Surclassement Forme+Chrono vs Cotes',
   horseResidualEdge: 'Mémoire erreur cheval (Sur/Sous-perf.)',
   consistencyScore: 'Régularité podiums vs échecs récents',
+  daysSinceLastRaceEdge: 'Fraîcheur / Rentrée (jours depuis dern. course)',
+  realChronoWeightEdge: 'Chrono réel PMU / Avantage Poids & Valeur',
+  cordeGoingAffinity: 'Affinité Corde × Terrain (Cheval & Entraîneur)',
+  podiumSecondThirdRatio: 'Profil Placé (2e/3e vs Victoires)',
 };
 
 export const DISCIPLINE_LABELS: Record<string, string> = {

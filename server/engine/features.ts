@@ -26,6 +26,10 @@ export const FEATURE_NAMES = [
   'fieldFormRankDiff',
   'horseResidualEdge',
   'consistencyScore',
+  'daysSinceLastRaceEdge',
+  'realChronoWeightEdge',
+  'cordeGoingAffinity',
+  'podiumSecondThirdRatio',
 ] as const;
 
 export const NUM_FEATURES = FEATURE_NAMES.length;
@@ -38,6 +42,11 @@ export interface FeatureState {
   jhStats: Map<string, { starts: number; wins: number; places: number }>;
   thStats: Map<string, { starts: number; wins: number; places: number }>;
   trackDistStats: Map<string, { count: number; sumSpeedProxy: number; sumSqSpeedProxy: number }>;
+  horseChronoEma: Map<string, { emaZ: number; starts: number }>;
+  trackChronoStats: Map<string, { count: number; sumRedKm: number; sumSqRedKm: number }>;
+  horseCordeStats: Map<string, { starts: number; wins: number; places: number }>;
+  horseGoingStats: Map<string, { starts: number; wins: number; places: number }>;
+  trainerGoingCordeStats: Map<string, { starts: number; wins: number; places: number }>;
 }
 
 export function createFeatureState(): FeatureState {
@@ -48,6 +57,11 @@ export function createFeatureState(): FeatureState {
     jhStats: new Map(),
     thStats: new Map(),
     trackDistStats: new Map(),
+    horseChronoEma: new Map(),
+    trackChronoStats: new Map(),
+    horseCordeStats: new Map(),
+    horseGoingStats: new Map(),
+    trainerGoingCordeStats: new Map(),
   };
 }
 
@@ -160,6 +174,24 @@ function distanceBucket(distance: number): number {
   return Math.round(distance / 200) * 200;
 }
 
+function normalizeGoingBucket(going: string): string {
+  const up = String(going || '').trim().toUpperCase();
+  if (up.includes('PSF') || up.includes('FIBR')) return 'PSF';
+  if (up.includes('SABL')) return 'SABLE';
+  if (up.includes('LOURD') || up.includes('COLLANT') || up.includes('TRES_SOUPLE')) return 'LOURD';
+  if (up.includes('SOUPLE')) return 'SOUPLE';
+  if (up.includes('LEGER') || up.includes('SEC')) return 'LEGER';
+  return 'BON';
+}
+
+function diffCalendarDays(prevIso: string, curIso: string): number | null {
+  if (!prevIso || !curIso) return null;
+  const pMs = Date.parse(`${prevIso.slice(0, 10)}T12:00:00Z`);
+  const cMs = Date.parse(`${curIso.slice(0, 10)}T12:00:00Z`);
+  if (!Number.isFinite(pMs) || !Number.isFinite(cMs) || cMs <= pMs) return null;
+  return Math.round((cMs - pMs) / 86_400_000);
+}
+
 export interface RaceFeatures {
   featureVectors: number[][];
   marketWinProbs: number[];
@@ -200,6 +232,24 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
     validRecentShares.length > 0
       ? validRecentShares.reduce((s, v) => s + v, 0) / validRecentShares.length
       : 0;
+
+  const validWeights = race.runners
+    .map((r) => r.handicapWeightKg)
+    .filter((w): w is number => typeof w === 'number' && Number.isFinite(w) && w > 25);
+  const meanWeightKg =
+    validWeights.length >= 2
+      ? validWeights.reduce((s, v) => s + v, 0) / validWeights.length
+      : null;
+
+  const validHandicapVals = race.runners
+    .map((r) => r.handicapValeur)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+  const meanHandicapVal =
+    validHandicapVals.length >= 2
+      ? validHandicapVals.reduce((s, v) => s + v, 0) / validHandicapVals.length
+      : null;
+
+  const goingBucket = normalizeGoingBucket(race.going);
 
   const featureVectors: number[][] = [];
   const signals: RunnerSignals[] = [];
@@ -365,6 +415,61 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
       : 0;
     const consistencyScore = musiqueParsed[i].consistencyScore;
 
+    // Feature 24: Days since last chronological race (freshness / lay-off curve)
+    const daysSinceLastRace = prev ? diffCalendarDays(prev.lastDate, race.raceDate) : null;
+    let daysSinceLastRaceEdge = 0;
+    if (daysSinceLastRace !== null) {
+      if (daysSinceLastRace <= 6) daysSinceLastRaceEdge = -0.22;
+      else if (daysSinceLastRace <= 28) daysSinceLastRaceEdge = 0.24;
+      else if (daysSinceLastRace <= 60) daysSinceLastRaceEdge = 0.05;
+      else if (daysSinceLastRace <= 110) daysSinceLastRaceEdge = -0.28;
+      else daysSinceLastRaceEdge = -0.55;
+    }
+
+    // Feature 25: Historical PMU real reduction km (trot) OR weight/allowance/valeur advantage (galop)
+    let realChronoWeightEdge = 0;
+    if (race.discipline === 'ATTELE' || race.discipline === 'MONTE') {
+      const hChrono = state.horseChronoEma.get(r.horseName);
+      if (hChrono && hChrono.starts > 0) {
+        const shrink = hChrono.starts / (hChrono.starts + 2.0);
+        realChronoWeightEdge = clamp(hChrono.emaZ * shrink, -1.6, 1.6);
+      }
+    } else {
+      let wEdge = 0;
+      if (meanWeightKg !== null && typeof r.handicapWeightKg === 'number' && r.handicapWeightKg > 25) {
+        wEdge += (meanWeightKg - r.handicapWeightKg) * 0.14;
+      }
+      if (typeof r.weightAllowanceKg === 'number' && r.weightAllowanceKg > 0) {
+        wEdge += Math.min(3.5, r.weightAllowanceKg) * 0.18;
+      }
+      if (meanHandicapVal !== null && typeof r.handicapValeur === 'number' && r.handicapValeur > 0) {
+        wEdge += (r.handicapValeur - meanHandicapVal) * 0.045;
+      }
+      realChronoWeightEdge = clamp(wEdge, -1.6, 1.6);
+    }
+
+    // Feature 26: Strictly historical Empirical-Bayes affinity for Corde x Going
+    const hcStat = state.horseCordeStats.get(`${r.horseName}|${race.corde}`);
+    const hgStat = state.horseGoingStats.get(`${r.horseName}|${goingBucket}`);
+    const tgcStat = state.trainerGoingCordeStats.get(`${r.trainer}|${race.corde}|${goingBucket}`);
+    const basePlacePrior = 0.28;
+    const hcDelta = hcStat ? ((hcStat.places + 4 * basePlacePrior) / (hcStat.starts + 4) - basePlacePrior) * 2.1 : 0;
+    const hgDelta = hgStat ? ((hgStat.places + 4 * basePlacePrior) / (hgStat.starts + 4) - basePlacePrior) * 2.2 : 0;
+    const tgcDelta = tgcStat ? ((tgcStat.places + 8 * basePlacePrior) / (tgcStat.starts + 8) - basePlacePrior) * 1.6 : 0;
+    const cordeGoingAffinity = clamp(hcDelta + hgDelta + tgcDelta, -1.2, 1.4);
+
+    // Feature 27: Specific 2nd+3rd podium tendency vs win-only profile
+    const startsForRatio = Math.max(4, r.racesCount);
+    const hasExact23 =
+      typeof r.placesSecond === 'number' &&
+      typeof r.placesThird === 'number' &&
+      r.racesCount >= 2;
+    const secondThirdShare = hasExact23
+      ? (r.placesSecond! + r.placesThird!) / startsForRatio
+      : Math.max(0, r.placesCount - r.winsCount) / startsForRatio;
+    const winShare = r.winsCount / startsForRatio;
+    const podiumSecondThirdRatio = clamp((secondThirdShare - 0.16) * 1.8 - winShare * 0.35, -0.8, 1.2);
+
     // Composite 0-100 multi-signal consensus quality score (strictly pre-start)
     let rawConsensus = 50;
     rawConsensus += clamp(musiqueParsed[i].formScore - raceFormMean, -0.4, 0.4) * 24;
@@ -375,6 +480,7 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
     rawConsensus += clamp((jthWinRate - 0.10) * 60, -8, 12);
     rawConsensus += shoeingChange * 5 + blinkersChange * 4;
     rawConsensus += internetDivergence * 10 + trainerIntent * 9 + recentYearShare * 4 + horseResidualEdge * 7;
+    rawConsensus += daysSinceLastRaceEdge * 4 + realChronoWeightEdge * 5 + cordeGoingAffinity * 6;
     const signalConsensus = Math.round(clamp(rawConsensus, 5, 99));
 
     const vec = [
@@ -402,6 +508,10 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
       fieldFormRankDiff,
       horseResidualEdge,
       consistencyScore,
+      daysSinceLastRaceEdge,
+      realChronoWeightEdge,
+      cordeGoingAffinity,
+      podiumSecondThirdRatio,
     ];
 
     featureVectors.push(vec);
@@ -428,6 +538,13 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
       signalConsensus,
       consistencyScore: Number(consistencyScore.toFixed(3)),
       horseResidualEdge: Number(horseResidualEdge.toFixed(3)),
+      ...(daysSinceLastRace !== null ? { daysSinceLastRace } : {}),
+      ...(Math.abs(cordeGoingAffinity) > 0.005
+        ? { cordeGoingScore: Number(cordeGoingAffinity.toFixed(3)) }
+        : {}),
+      ...(r.livePlaceOdds && r.livePlaceOdds > 1.01
+        ? { livePlaceOdds: Number(r.livePlaceOdds.toFixed(2)) }
+        : {}),
     });
   }
 
@@ -447,6 +564,14 @@ export function updateFeatureStateAfterRace(
     td = { count: 0, sumSpeedProxy: 0, sumSqSpeedProxy: 0 };
     state.trackDistStats.set(trackKey, td);
   }
+
+  const goingBucket = normalizeGoingBucket(race.going);
+  const tcStat = state.trackChronoStats.get(trackKey);
+  const tcMean = tcStat && tcStat.count >= 8 ? tcStat.sumRedKm / tcStat.count : null;
+  const tcStd =
+    tcStat && tcStat.count >= 8
+      ? Math.sqrt(Math.max(0.25, tcStat.sumSqRedKm / tcStat.count - (tcMean || 0) ** 2))
+      : null;
 
   const placeCutoff = race.runnersCount <= 7 ? 2 : 3;
 
@@ -486,6 +611,33 @@ export function updateFeatureStateAfterRace(
         }
       }
 
+      if (
+        (race.discipline === 'ATTELE' || race.discipline === 'MONTE') &&
+        typeof r.reductionKm === 'number' &&
+        r.reductionKm > 60 &&
+        r.reductionKm < 115
+      ) {
+        let tc = state.trackChronoStats.get(trackKey);
+        if (!tc) {
+          tc = { count: 0, sumRedKm: 0, sumSqRedKm: 0 };
+          state.trackChronoStats.set(trackKey, tc);
+        }
+        tc.count++;
+        tc.sumRedKm += r.reductionKm;
+        tc.sumSqRedKm += r.reductionKm * r.reductionKm;
+        if (tcMean !== null && tcStd !== null) {
+          // Lower sec/km = faster = positive speed z-score
+          const chronoZ = clamp((tcMean - r.reductionKm) / tcStd, -2.5, 2.5);
+          const prevCh = state.horseChronoEma.get(r.horseName);
+          if (!prevCh) {
+            state.horseChronoEma.set(r.horseName, { emaZ: chronoZ, starts: 1 });
+          } else {
+            prevCh.emaZ = 0.65 * prevCh.emaZ + 0.35 * chronoZ;
+            prevCh.starts += 1;
+          }
+        }
+      }
+
       const jthKey = `${r.jockeyDriver}|${r.trainer}|${race.hippodrome}`;
       const jhKey = `${r.jockeyDriver}|${race.hippodrome}`;
       const thKey = `${r.trainer}|${race.hippodrome}`;
@@ -504,6 +656,9 @@ export function updateFeatureStateAfterRace(
       updateBucket(state.jthStats, jthKey);
       updateBucket(state.jhStats, jhKey);
       updateBucket(state.thStats, thKey);
+      updateBucket(state.horseCordeStats, `${r.horseName}|${race.corde}`);
+      updateBucket(state.horseGoingStats, `${r.horseName}|${goingBucket}`);
+      updateBucket(state.trainerGoingCordeStats, `${r.trainer}|${race.corde}|${goingBucket}`);
     }
   }
 }

@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { Discipline, PmuPool } from '../../src/types/turf.ts';
-import type { LoadedDataset, RawRace, RawRunner } from './csvLoader.ts';
+import type { LivePoolCombis, LoadedDataset, RawRace, RawRaceRealPayouts, RawRunner } from './csvLoader.ts';
 
 const PMU_BASE = 'https://online.turfinfo.api.pmu.fr/rest/client/61/programme';
 const CACHE_PATH = path.resolve(process.cwd(), 'data', 'pmu-live-cache.json');
@@ -104,6 +104,300 @@ function parseOptionalTrend(rapportObj: any): number | undefined {
   return Number.isFinite(v) ? Number(v.toFixed(2)) : undefined;
 }
 
+function parseFinitePositive(raw: unknown): number | undefined {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function parseFiniteNonNeg(raw: unknown): number | undefined {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+function parseCombiNums(raw: unknown): number[] {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0);
+  }
+  const str = String(raw || '').trim();
+  if (!str) return [];
+  const matches = str.match(/\d+/g);
+  if (!matches) return [];
+  return matches.map((m) => Number(m)).filter((n) => Number.isFinite(n) && n > 0);
+}
+
+function sortedComboKey(nums: number[]): string {
+  return [...nums].sort((a, b) => a - b).join('-');
+}
+
+function orderedComboKey(nums: number[]): string {
+  return nums.join('-');
+}
+
+function parseParticipantExtras(
+  p: any,
+  prev: RawRunner | undefined,
+  isFinished: boolean,
+): {
+  reductionKm?: number;
+  handicapValeur?: number;
+  handicapWeightKg?: number;
+  weightAllowanceKg?: number;
+  placesSecond?: number;
+  placesThird?: number;
+} {
+  const placesSecond = parseFiniteNonNeg(p?.nombrePlacesSecond) ?? prev?.placesSecond;
+  const placesThird = parseFiniteNonNeg(p?.nombrePlacesTroisieme) ?? prev?.placesThird;
+  const handicapValeur = parseFinitePositive(p?.handicapValeur) ?? prev?.handicapValeur;
+  const rawWeight = parseFinitePositive(p?.handicapPoids);
+  const handicapWeightKg = rawWeight !== undefined ? Number((rawWeight / 10).toFixed(1)) : prev?.handicapWeightKg;
+  const rawCondWeight = parseFinitePositive(p?.poidsConditionMonte);
+  const weightAllowanceKg =
+    rawWeight !== undefined && rawCondWeight !== undefined && rawWeight > rawCondWeight
+      ? Number(((rawWeight - rawCondWeight) / 10).toFixed(1))
+      : prev?.weightAllowanceKg;
+  const rawRedKm = isFinished ? parseFinitePositive(p?.reductionKilometrique) : undefined;
+  const reductionKm =
+    rawRedKm !== undefined ? Number((rawRedKm / 1000).toFixed(2)) : prev?.reductionKm;
+
+  return {
+    reductionKm,
+    handicapValeur,
+    handicapWeightKg,
+    weightAllowanceKg,
+    placesSecond,
+    placesThird,
+  };
+}
+
+interface ParsedCombinaisonsResult {
+  placeByNum: Map<number, { odds: number; share: number }>;
+  livePoolCombis: LivePoolCombis;
+}
+
+function parseCombinaisonsPayload(json: any, runnersCount: number): ParsedCombinaisonsResult | null {
+  const blocks: any[] = Array.isArray(json?.combinaisons)
+    ? json.combinaisons
+    : Array.isArray(json)
+      ? json
+      : [];
+  if (blocks.length === 0) return null;
+
+  const placeByNum = new Map<number, { odds: number; share: number }>();
+  const livePoolCombis: LivePoolCombis = { updatedAt: new Date().toISOString() };
+  const kPlaces = runnersCount <= 7 ? 2 : 3;
+
+  for (const blk of blocks) {
+    const pariType = String(blk?.pariType || blk?.typePari || '').trim().toUpperCase();
+    const liste: any[] = Array.isArray(blk?.listeCombinaisons) ? blk.listeCombinaisons : [];
+    if (liste.length === 0) continue;
+
+    let totalCentimes = Number(blk?.totalEnjeu);
+    if (!Number.isFinite(totalCentimes) || totalCentimes <= 0) {
+      totalCentimes = liste.reduce((s, item) => s + Math.max(0, Number(item?.totalEnjeu) || 0), 0);
+    }
+    const poolEur = totalCentimes / 100;
+    if (poolEur < 120) continue;
+
+    if (pariType === 'SIMPLE_PLACE') {
+      livePoolCombis.simplePlaceTotalEur = Math.round(poolEur);
+      const entries = liste
+        .map((item) => ({
+          nums: parseCombiNums(item?.combinaison),
+          stake: Math.max(0, (Number(item?.totalEnjeu) || 0) / 100),
+        }))
+        .filter((e) => e.nums.length === 1 && e.stake > 0);
+      if (entries.length < 2) continue;
+      const sumEntries = entries.reduce((s, e) => s + e.stake, 0) || poolEur;
+      const effPool = Math.max(poolEur, sumEntries);
+      const netPool = effPool * (1 - 0.165);
+
+      for (const e of entries) {
+        const s_i = e.stake;
+        const restPool = Math.max(1, effPool - s_i);
+        let expectedOthers = 0;
+        for (const o of entries) {
+          if (o.nums[0] === e.nums[0]) continue;
+          expectedOthers += o.stake * Math.min(0.88, ((kPlaces - 1) * o.stake) / restPool);
+        }
+        const profitPool = Math.max(0.05 * s_i * kPlaces, netPool - s_i - expectedOthers);
+        const rawOdds = 1 + profitPool / (kPlaces * s_i);
+        const clampedOdds = Number(Math.min(45, Math.max(1.1, rawOdds)).toFixed(2));
+        placeByNum.set(e.nums[0], {
+          odds: clampedOdds,
+          share: Number((s_i / effPool).toFixed(4)),
+        });
+      }
+      continue;
+    }
+
+    if (
+      pariType === 'COUPLE_GAGNANT' ||
+      pariType === 'COUPLE_PLACE' ||
+      pariType === 'DEUX_SUR_QUATRE' ||
+      pariType === 'TRIO'
+    ) {
+      const entries = liste
+        .map((item) => ({
+          nums: parseCombiNums(item?.combinaison),
+          stake: Math.max(0, (Number(item?.totalEnjeu) || 0) / 100),
+        }))
+        .filter((e) => e.stake > 0 && (pariType === 'TRIO' ? e.nums.length === 3 : e.nums.length === 2));
+      if (entries.length < 2) continue;
+
+      entries.sort((a, b) => b.stake - a.stake);
+      const topEntries = entries.slice(0, 48);
+      const medianStake = entries[Math.min(entries.length - 1, Math.floor(entries.length * 0.25))]?.stake || entries[0].stake;
+      const oddsMap: Record<string, number> = {};
+
+      if (pariType === 'COUPLE_GAGNANT') {
+        livePoolCombis.coupleGagnantTotalEur = Math.round(poolEur);
+        for (const e of topEntries) {
+          const raw = (poolEur * 0.76) / Math.max(1, e.stake);
+          oddsMap[sortedComboKey(e.nums)] = Number(Math.min(140, Math.max(2.0, raw)).toFixed(2));
+        }
+        livePoolCombis.coupleGagnant = oddsMap;
+      } else if (pariType === 'COUPLE_PLACE') {
+        livePoolCombis.couplePlaceTotalEur = Math.round(poolEur);
+        const estOther2 = Math.min(poolEur * 0.42, Math.max(2 * medianStake, poolEur * 0.08));
+        for (const e of topEntries) {
+          const profit = Math.max(0.25 * e.stake, poolEur * 0.76 - e.stake - estOther2);
+          const raw = 1 + profit / (3 * Math.max(1, e.stake));
+          oddsMap[sortedComboKey(e.nums)] = Number(Math.min(55, Math.max(1.6, raw)).toFixed(2));
+        }
+        livePoolCombis.couplePlace = oddsMap;
+      } else if (pariType === 'DEUX_SUR_QUATRE') {
+        livePoolCombis.deuxSurQuatreTotalEur = Math.round(poolEur);
+        const estOther5 = Math.min(poolEur * 0.48, Math.max(4.5 * medianStake, poolEur * 0.14));
+        for (const e of topEntries) {
+          const raw = (poolEur * 0.73) / Math.max(1, e.stake + estOther5);
+          oddsMap[sortedComboKey(e.nums)] = Number(Math.min(35, Math.max(1.5, raw)).toFixed(2));
+        }
+        livePoolCombis.deuxSurQuatre = oddsMap;
+      } else if (pariType === 'TRIO') {
+        livePoolCombis.trioTotalEur = Math.round(poolEur);
+        for (const e of topEntries) {
+          const raw = (poolEur * 0.72) / Math.max(0.5, e.stake);
+          oddsMap[sortedComboKey(e.nums)] = Number(Math.min(320, Math.max(4.0, raw)).toFixed(2));
+        }
+        livePoolCombis.trio = oddsMap;
+      }
+    }
+  }
+
+  if (
+    placeByNum.size === 0 &&
+    !livePoolCombis.coupleGagnant &&
+    !livePoolCombis.couplePlace &&
+    !livePoolCombis.deuxSurQuatre &&
+    !livePoolCombis.trio
+  ) {
+    return null;
+  }
+  return { placeByNum, livePoolCombis };
+}
+
+function parseDefinitivePayoutsPayload(json: any): RawRaceRealPayouts | undefined {
+  const blocks: any[] = Array.isArray(json)
+    ? json
+    : Array.isArray(json?.rapportsDefinitifs)
+      ? json.rapportsDefinitifs
+      : Array.isArray(json?.rapports)
+        ? json.rapports
+        : [];
+  if (blocks.length === 0) return undefined;
+
+  const out: RawRaceRealPayouts = {};
+  let hasAny = false;
+
+  for (const blk of blocks) {
+    const typePari = String(blk?.typePari || '').trim().toUpperCase();
+    const rapports: any[] = Array.isArray(blk?.rapports) ? blk.rapports : [];
+    for (const rp of rapports) {
+      const divCents = Number(rp?.dividendePourUnEuro ?? rp?.dividende);
+      if (!Number.isFinite(divCents) || divCents < 100) continue;
+      const mult = Number((divCents / 100).toFixed(2));
+      const nums = parseCombiNums(rp?.combinaison);
+      const lib = String(rp?.libelle || '').toUpperCase();
+
+      if (typePari === 'SIMPLE_GAGNANT' && nums.length === 1) {
+        if (!out.simpleGagnant) out.simpleGagnant = {};
+        out.simpleGagnant[String(nums[0])] = mult;
+        hasAny = true;
+      } else if (typePari === 'SIMPLE_PLACE' && nums.length === 1) {
+        if (!out.simplePlace) out.simplePlace = {};
+        out.simplePlace[String(nums[0])] = mult;
+        hasAny = true;
+      } else if (typePari === 'COUPLE_GAGNANT' && nums.length >= 2) {
+        if (!out.coupleGagnant) out.coupleGagnant = {};
+        out.coupleGagnant[sortedComboKey(nums)] = mult;
+        hasAny = true;
+      } else if (typePari === 'COUPLE_PLACE' && nums.length >= 2) {
+        if (!out.couplePlace) out.couplePlace = {};
+        out.couplePlace[sortedComboKey(nums)] = mult;
+        hasAny = true;
+      } else if (typePari === 'COUPLE_ORDRE' && nums.length >= 2) {
+        if (!out.coupleOrdre) out.coupleOrdre = {};
+        out.coupleOrdre[orderedComboKey(nums)] = mult;
+        hasAny = true;
+      } else if (typePari === 'DEUX_SUR_QUATRE') {
+        if (!out.deuxSurQuatre || mult > 1) {
+          out.deuxSurQuatre = mult;
+          hasAny = true;
+        }
+      } else if (typePari === 'TRIO' && nums.length >= 3) {
+        if (!out.trio) out.trio = {};
+        out.trio[sortedComboKey(nums)] = mult;
+        hasAny = true;
+      } else if (typePari === 'TRIO_ORDRE' && nums.length >= 3) {
+        if (!out.trioOrdre) out.trioOrdre = {};
+        out.trioOrdre[orderedComboKey(nums)] = mult;
+        hasAny = true;
+      } else if (typePari.startsWith('MULTI') || typePari.startsWith('MINI_MULTI')) {
+        const match = lib.match(/EN\s*([4567])/) || typePari.match(/([4567])/);
+        const k = match?.[1];
+        if (k) {
+          if (!out.multi) out.multi = {};
+          out.multi[k] = mult;
+          hasAny = true;
+        }
+      } else if (typePari === 'PICK5') {
+        if (!lib.includes('ORDRE') || lib.includes('DESORDRE')) {
+          if (!out.pick5 || lib.includes('DESORDRE')) {
+            out.pick5 = mult;
+            hasAny = true;
+          }
+        }
+      } else if (typePari === 'QUINTE_PLUS') {
+        if (lib.includes('DESORDRE')) {
+          out.quinteDesordre = mult;
+          hasAny = true;
+        }
+      }
+    }
+  }
+
+  return hasAny ? out : undefined;
+}
+
+async function fetchLivePoolCombis(
+  ddmmyyyy: string,
+  rNum: number,
+  cNum: number,
+  runnersCount: number,
+): Promise<ParsedCombinaisonsResult | null> {
+  const json = await fetchJsonSafe(pmuUrl(`/${ddmmyyyy}/R${rNum}/C${cNum}/combinaisons`, 'OFFLINE'));
+  return json ? parseCombinaisonsPayload(json, runnersCount) : null;
+}
+
+async function fetchDefinitivePayouts(
+  ddmmyyyy: string,
+  rNum: number,
+  cNum: number,
+): Promise<RawRaceRealPayouts | undefined> {
+  const json = await fetchJsonSafe(pmuUrl(`/${ddmmyyyy}/R${rNum}/C${cNum}/rapports-definitifs`, 'OFFLINE'));
+  return json ? parseDefinitivePayoutsPayload(json) : undefined;
+}
+
 export function loadPmuCache(pool: PmuPool = 'OFFLINE'): RawRace[] {
   try {
     if (!fs.existsSync(CACHE_PATH)) return [];
@@ -204,8 +498,44 @@ export function mergeCachedPmuRacesIntoDataset(dataset: LoadedDataset): number {
     const idx = byKey.get(cr.raceKey);
     if (idx !== undefined) {
       const existing = dataset.races[idx];
-      // Never modify a race whose official definitive arrival is already recorded
-      if (existing.isFinished) continue;
+      // Preserve finished outcomes; only backfill missing realPayouts / extended participant fields
+      if (existing.isFinished) {
+        let changedExisting = false;
+        if (cr.realPayouts && !existing.realPayouts) {
+          existing.realPayouts = cr.realPayouts;
+          changedExisting = true;
+        }
+        for (const ru of existing.runners) {
+          const cachedRu = cr.runners.find((o) => o.numPmu === ru.numPmu);
+          if (!cachedRu) continue;
+          if (cachedRu.reductionKm !== undefined && ru.reductionKm === undefined) {
+            ru.reductionKm = cachedRu.reductionKm;
+            changedExisting = true;
+          }
+          if (cachedRu.handicapValeur !== undefined && ru.handicapValeur === undefined) {
+            ru.handicapValeur = cachedRu.handicapValeur;
+            changedExisting = true;
+          }
+          if (cachedRu.handicapWeightKg !== undefined && ru.handicapWeightKg === undefined) {
+            ru.handicapWeightKg = cachedRu.handicapWeightKg;
+            changedExisting = true;
+          }
+          if (cachedRu.weightAllowanceKg !== undefined && ru.weightAllowanceKg === undefined) {
+            ru.weightAllowanceKg = cachedRu.weightAllowanceKg;
+            changedExisting = true;
+          }
+          if (cachedRu.placesSecond !== undefined && ru.placesSecond === undefined) {
+            ru.placesSecond = cachedRu.placesSecond;
+            changedExisting = true;
+          }
+          if (cachedRu.placesThird !== undefined && ru.placesThird === undefined) {
+            ru.placesThird = cachedRu.placesThird;
+            changedExisting = true;
+          }
+        }
+        if (changedExisting) merged++;
+        continue;
+      }
       // Preserve CSV morning/t30 odds if existing had richer snapshots, while keeping live finishes & current odds
       if (cr.isFinished && !existing.isFinished) {
         dataset.races[idx] = {
@@ -307,12 +637,14 @@ function hasRawRaceChanged(prev: RawRace, next: RawRace): boolean {
       Math.abs(rn.t30Odds - rp.t30Odds) > 0.005 ||
       Math.abs(rn.t5Odds - rp.t5Odds) > 0.005 ||
       Math.abs((rn.internetOdds ?? 0) - (rp.internetOdds ?? 0)) > 0.005 ||
+      Math.abs((rn.livePlaceOdds ?? 0) - (rp.livePlaceOdds ?? 0)) > 0.01 ||
       Boolean(rn.grossePrise) !== Boolean(rp.grossePrise) ||
       rn.finishPosition !== rp.finishPosition
     ) {
       return true;
     }
   }
+  if (!prev.realPayouts && next.realPayouts) return true;
   return false;
 }
 
@@ -423,6 +755,7 @@ export async function syncPmuWithDataset(
     }
 
     const toFetchParticipants: PendingCourseSync[] = [];
+    const toBackfillPayouts: RawRace[] = [];
 
     for (const reunion of reunions) {
       const rNum = Number(reunion.numOfficiel) || 1;
@@ -433,8 +766,12 @@ export async function syncPmuWithDataset(
         const existingIdx = raceIdxByKey.get(raceKey);
         const existingRace = existingIdx !== undefined ? dataset.races[existingIdx] : undefined;
 
-        // Never touch a race that already reached ARRIVEE_DEFINITIVE
+        // Never alter results on a race that already reached ARRIVEE_DEFINITIVE,
+        // except lightweight one-shot backfill of official settled PMU dividends when missing
         if (existingRace && existingRace.isFinished) {
+          if (isoDate >= lookbackStart && !existingRace.realPayouts && toBackfillPayouts.length < 36) {
+            toBackfillPayouts.push(existingRace);
+          }
           continue;
         }
 
@@ -473,13 +810,36 @@ export async function syncPmuWithDataset(
       }
     }
 
+    if (toBackfillPayouts.length > 0) {
+      await mapWithConcurrency(toBackfillPayouts, 6, async (finishedRace) => {
+        const payouts = await fetchDefinitivePayouts(
+          ddmmyyyy,
+          finishedRace.reunionNum,
+          finishedRace.courseNum,
+        );
+        if (payouts) {
+          finishedRace.realPayouts = payouts;
+          updatedRaces++;
+          updatedPastRaces++;
+          touchedRacesForCache.set(finishedRace.raceKey, finishedRace);
+        }
+      });
+    }
+
     await mapWithConcurrency(toFetchParticipants, 6, async (item) => {
       const { raceKey, reunion, course, existingIdx, existingRace, officialOrder, isFinished, isEventRace } = item;
       const rNum = Number(reunion.numOfficiel) || 1;
       const cNum = Number(course.numOrdre) || 1;
-      const [pJson, pInternetJson] = await Promise.all([
+      const estRunnersCount = Number(course.nombreDeclaresPartants) || existingRace?.runnersCount || 12;
+      const [pJson, pInternetJson, poolCombis, settledPayouts] = await Promise.all([
         fetchJsonSafe(pmuUrl(`/${ddmmyyyy}/R${rNum}/C${cNum}/participants`, 'OFFLINE')),
         fetchJsonSafe(pmuUrl(`/${ddmmyyyy}/R${rNum}/C${cNum}/participants`, 'INTERNET')),
+        isoDate === todayParis && !isFinished
+          ? fetchLivePoolCombis(ddmmyyyy, rNum, cNum, estRunnersCount)
+          : Promise.resolve(null),
+        isFinished
+          ? fetchDefinitivePayouts(ddmmyyyy, rNum, cNum)
+          : Promise.resolve(undefined),
       ]);
       const rawParticipants: any[] = Array.isArray(pJson?.participants) ? pJson.participants : [];
       const internetByNum = new Map<number, any>();
@@ -561,6 +921,8 @@ export async function syncPmuWithDataset(
                 typeof p.driverChange === 'boolean' ? p.driverChange : Boolean(prev?.driverChange);
               const supplemented =
                 Number(p.supplement) > 0 ? true : Boolean(prev?.supplemented);
+              const extras = parseParticipantExtras(p, prev, isFinished);
+              const poolPlace = poolCombis?.placeByNum.get(numPmu);
 
               return {
                 runnerId: prev?.runnerId ?? ++nextRunnerId,
@@ -597,6 +959,9 @@ export async function syncPmuWithDataset(
                 driverChange,
                 recentYearEarnings,
                 supplemented,
+                livePlaceOdds: poolPlace?.odds ?? prev?.livePlaceOdds,
+                livePlacePoolShare: poolPlace?.share ?? prev?.livePlacePoolShare,
+                ...extras,
               };
             })
           : existingRace!.runners;
@@ -651,6 +1016,8 @@ export async function syncPmuWithDataset(
         legacyHitTrio: existingRace?.legacyHitTrio ?? false,
         legacyHitQuinte: existingRace?.legacyHitQuinte ?? false,
         runners,
+        livePoolCombis: poolCombis?.livePoolCombis ?? existingRace?.livePoolCombis,
+        realPayouts: settledPayouts ?? existingRace?.realPayouts,
       };
 
       if (existingIdx !== undefined && existingRace) {
@@ -708,12 +1075,17 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
   const startMs = Date.parse(race.startTime);
   const nowMs = Date.now();
   const shouldCheckCourseStatus = Number.isFinite(startMs) && nowMs >= startMs - 5 * 60_000;
+  const minsToStart = Number.isFinite(startMs) ? (startMs - nowMs) / 60_000 : null;
+  const shouldFetchPoolCombis = !race.livePoolCombis || minsToStart === null || minsToStart <= 90;
 
-  const [pJson, pInternetJson, cJson] = await Promise.all([
+  const [pJson, pInternetJson, cJson, poolCombis] = await Promise.all([
     fetchJsonSafe(pmuUrl(`/${ddmmyyyy}/R${race.reunionNum}/C${race.courseNum}/participants`, 'OFFLINE')),
     fetchJsonSafe(pmuUrl(`/${ddmmyyyy}/R${race.reunionNum}/C${race.courseNum}/participants`, 'INTERNET')),
     shouldCheckCourseStatus
       ? fetchJsonSafe(pmuUrl(`/${ddmmyyyy}/R${race.reunionNum}/C${race.courseNum}`, 'OFFLINE'))
+      : Promise.resolve(null),
+    shouldFetchPoolCombis
+      ? fetchLivePoolCombis(ddmmyyyy, race.reunionNum, race.courseNum, race.runnersCount || race.runners.length)
       : Promise.resolve(null),
   ]);
 
@@ -732,7 +1104,6 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
     return { changed: false, newlyFinished: false, bettingOpenOnPmu: null };
   }
 
-  const minsToStart = Number.isFinite(startMs) ? (startMs - nowMs) / 60_000 : null;
   let oddsOrFieldsChanged = false;
 
   const activeByNum = new Map<number, any>();
@@ -796,6 +1167,10 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
     );
     const trainerAdvice = parseTrainerAdvice(p.avisEntraineur) ?? prev.trainerAdvice;
     const driverChange = typeof p.driverChange === 'boolean' ? p.driverChange : prev.driverChange;
+    const extras = parseParticipantExtras(p, prev, courseFinished);
+    const poolPlace = poolCombis?.placeByNum.get(numPmu);
+    const livePlaceOdds = poolPlace?.odds ?? prev.livePlaceOdds;
+    const livePlacePoolShare = poolPlace?.share ?? prev.livePlacePoolShare;
 
     const posFromOrder = courseFinished ? courseOrder.indexOf(numPmu) : -1;
     const pFinish = Number(p.ordreArrivee);
@@ -813,6 +1188,7 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
       Math.abs(t30Odds - prev.t30Odds) > 0.005 ||
       Math.abs(t5Odds - prev.t5Odds) > 0.005 ||
       Math.abs((internetOdds ?? 0) - (prev.internetOdds ?? 0)) > 0.005 ||
+      Math.abs((livePlaceOdds ?? 0) - (prev.livePlaceOdds ?? 0)) > 0.01 ||
       grossePrise !== Boolean(prev.grossePrise) ||
       finishPosition !== prev.finishPosition
     ) {
@@ -832,6 +1208,9 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
       grossePrise,
       trainerAdvice,
       driverChange,
+      livePlaceOdds,
+      livePlacePoolShare,
+      ...extras,
       finishPosition,
     });
   }
@@ -865,8 +1244,20 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
       ? new Date(remoteStartMs).toISOString()
       : null;
 
-  if (newlyFinished || orderUpdated || updatedRunners.length !== race.runnersCount || (updatedStartTime && updatedStartTime !== race.startTime)) {
+  if (
+    poolCombis?.livePoolCombis ||
+    newlyFinished ||
+    orderUpdated ||
+    updatedRunners.length !== race.runnersCount ||
+    (updatedStartTime && updatedStartTime !== race.startTime)
+  ) {
     oddsOrFieldsChanged = true;
+  }
+
+  let settledPayouts: RawRaceRealPayouts | undefined;
+  if (newlyFinished || (nowFinished && !race.realPayouts)) {
+    settledPayouts = await fetchDefinitivePayouts(ddmmyyyy, race.reunionNum, race.courseNum);
+    if (settledPayouts) oddsOrFieldsChanged = true;
   }
 
   if (oddsOrFieldsChanged) {
@@ -874,6 +1265,12 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
     race.runnersCount = updatedRunners.length;
     if (updatedStartTime) race.startTime = updatedStartTime;
     race.isFinished = nowFinished;
+    if (poolCombis?.livePoolCombis) {
+      race.livePoolCombis = poolCombis.livePoolCombis;
+    }
+    if (settledPayouts) {
+      race.realPayouts = settledPayouts;
+    }
     if (nowFinished && derivedOrder.length >= 2) {
       race.officialOrder = derivedOrder;
     }

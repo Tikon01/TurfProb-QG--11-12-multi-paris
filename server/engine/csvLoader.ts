@@ -37,6 +37,41 @@ export interface RawRunner {
   driverChange?: boolean;
   recentYearEarnings?: number;
   supplemented?: boolean;
+  livePlaceOdds?: number;
+  livePlacePoolShare?: number;
+  reductionKm?: number;
+  handicapValeur?: number;
+  handicapWeightKg?: number;
+  weightAllowanceKg?: number;
+  placesSecond?: number;
+  placesThird?: number;
+}
+
+export interface LivePoolCombis {
+  simplePlaceTotalEur?: number;
+  coupleGagnant?: Record<string, number>;
+  coupleGagnantTotalEur?: number;
+  couplePlace?: Record<string, number>;
+  couplePlaceTotalEur?: number;
+  deuxSurQuatre?: Record<string, number>;
+  deuxSurQuatreTotalEur?: number;
+  trio?: Record<string, number>;
+  trioTotalEur?: number;
+  updatedAt?: string;
+}
+
+export interface RawRaceRealPayouts {
+  simpleGagnant?: Record<string, number>;
+  simplePlace?: Record<string, number>;
+  coupleGagnant?: Record<string, number>;
+  couplePlace?: Record<string, number>;
+  coupleOrdre?: Record<string, number>;
+  deuxSurQuatre?: number;
+  trio?: Record<string, number>;
+  trioOrdre?: Record<string, number>;
+  multi?: Record<string, number>;
+  pick5?: number;
+  quinteDesordre?: number;
 }
 
 export interface RawRace {
@@ -70,6 +105,8 @@ export interface RawRace {
   legacyHitTrio: boolean;
   legacyHitQuinte: boolean;
   runners: RawRunner[];
+  livePoolCombis?: LivePoolCombis;
+  realPayouts?: RawRaceRealPayouts;
 }
 
 export interface LoadedDataset {

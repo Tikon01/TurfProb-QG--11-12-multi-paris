@@ -57,6 +57,7 @@ export interface EngineConfig {
   autoLossLimitPct?: number;
   notifyNtfyEnabled?: boolean;
   notifyNtfyTopic?: string;
+  prioritizeHighHitFormats?: boolean;
 }
 
 export type TacticalRole =
@@ -92,6 +93,9 @@ export interface RunnerSignals {
   signalConsensus?: number;    // 0..100 composite agreement score across all signals
   consistencyScore?: number;   // Recent musique podium consistency vs consecutive blanks
   horseResidualEdge?: number;  // Strictly historical out-of-sample horse residual EMA
+  daysSinceLastRace?: number;  // Days since last recorded race in chronological window
+  cordeGoingScore?: number;    // Historical Empirical-Bayes horse/trainer corde x going affinity
+  livePlaceOdds?: number;      // Real PMU live pool Simple Placé odds estimate when available
 }
 
 export interface RunnerPrediction {

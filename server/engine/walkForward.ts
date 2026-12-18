@@ -87,17 +87,23 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   autoLossLimitPct: 0,
   notifyNtfyEnabled: false,
   notifyNtfyTopic: '',
+  prioritizeHighHitFormats: true,
 };
 
 interface DisciplineModel {
   winW: number[];
   placeW: number[];
+  placeSmallW: number[];
   winVel: number[];
   placeVel: number[];
+  placeSmallVel: number[];
   placeBias: number;
+  placeSmallBias: number;
   winCal: WalkForwardCalibrator;
   placeCal: WalkForwardCalibrator;
+  placeSmallCal: WalkForwardCalibrator;
   updates: number;
+  updatesSmall: number;
 }
 
 function createInitialModel(discipline: Discipline): DisciplineModel {
@@ -177,15 +183,35 @@ function createInitialModel(discipline: Discipline): DisciplineModel {
   placeW[22] = 0.18;
   placeW[23] = 0.20;
 
+  // Rich chronological form, PMU chrono/weight, corde x going affinity & 2nd/3rd podium profile
+  winW[24] = 0.09;   // daysSinceLastRaceEdge
+  winW[25] = 0.14;   // realChronoWeightEdge
+  winW[26] = 0.11;   // cordeGoingAffinity
+  winW[27] = -0.05;  // podiumSecondThirdRatio
+
+  placeW[24] = 0.08;
+  placeW[25] = 0.12;
+  placeW[26] = 0.14;
+  placeW[27] = 0.18;
+
+  const placeSmallW = [...placeW];
+  placeSmallW[0] = 0.95;
+  placeSmallW[27] = 0.15;
+
   return {
     winW,
     placeW,
+    placeSmallW,
     winVel: new Array<number>(NUM_FEATURES).fill(0),
     placeVel: new Array<number>(NUM_FEATURES).fill(0),
+    placeSmallVel: new Array<number>(NUM_FEATURES).fill(0),
     placeBias: 0.0,
+    placeSmallBias: 0.0,
     winCal: new WalkForwardCalibrator(-5.5, 1.4),
     placeCal: new WalkForwardCalibrator(-4.0, 2.6),
+    placeSmallCal: new WalkForwardCalibrator(-4.0, 2.6),
     updates: 0,
+    updatesSmall: 0,
   };
 }
 
@@ -489,13 +515,17 @@ export function runWalkForwardEngine(
     const { featureVectors, marketWinProbs, signals, speedProxies } = extractRaceFeatures(race, fState);
     const marketPlaceProbs = computeMarketPlaceProbs(marketWinProbs, race.runnersCount);
     const placeMarketLogits = marketPlaceProbs.map((p) => logit(clampProb(p)));
-    const kPlaces = race.runnersCount <= 7 ? 2 : 3;
+    const isSmallField = race.runnersCount <= 7;
+    const kPlaces = isSmallField ? 2 : 3;
+    const activePlaceW = isSmallField ? model.placeSmallW : model.placeW;
+    const activePlaceBias = isSmallField ? model.placeSmallBias : model.placeBias;
+    const activePlaceCal = isSmallField ? model.placeSmallCal : model.placeCal;
 
     const winLogits = featureVectors.map((x) => dot(model.winW, x));
     const rawWinProbs = softmax(winLogits);
 
     const rawPlaceProbsUnnorm = featureVectors.map((x, i) =>
-      clampProb(sigmoid(model.placeBias + model.placeW[0] * placeMarketLogits[i] + dot(model.placeW, x, 1))),
+      clampProb(sigmoid(activePlaceBias + activePlaceW[0] * placeMarketLogits[i] + dot(activePlaceW, x, 1))),
     );
     const rawPlaceProbs = normalizeLogitShift(rawPlaceProbsUnnorm, kPlaces);
 
@@ -505,12 +535,24 @@ export function runWalkForwardEngine(
     const calWinProbs = normalizeToSum(calWinUnnorm, 1.0);
 
     const calPlaceUnnorm = rawPlaceProbs.map((p, i) =>
-      model.placeCal.calibrate(p, race.runners[i].currentOdds, activeCfg.calibrationMode),
+      activePlaceCal.calibrate(p, race.runners[i].currentOdds, activeCfg.calibrationMode),
     );
     const calPlaceProbs = normalizeLogitShift(calPlaceUnnorm, kPlaces);
 
+    const simplePlacePoolEur = race.livePoolCombis?.simplePlaceTotalEur ?? 800;
+    const poolBlendW = Math.min(0.82, Math.max(0.25, simplePlacePoolEur / 2500));
+
     const runnersPred: RunnerPrediction[] = race.runners.map((r, i) => {
-      const estPlaceOdds = estimatePmuPlaceOdds(marketPlaceProbs[i], r.currentOdds, race.runnersCount);
+      const theoPlaceOdds = estimatePmuPlaceOdds(marketPlaceProbs[i], r.currentOdds, race.runnersCount);
+      const estPlaceOdds =
+        r.livePlaceOdds && r.livePlaceOdds > 1.05
+          ? Number(
+              Math.min(
+                Math.max(1.1, poolBlendW * r.livePlaceOdds + (1 - poolBlendW) * theoPlaceOdds),
+                Math.max(1.3, r.currentOdds * 0.6 + 0.75),
+              ).toFixed(2),
+            )
+          : theoPlaceOdds;
       const winEv = calWinProbs[i] * r.currentOdds - 1;
       const placeEv = calPlaceProbs[i] * estPlaceOdds - 1;
       const kw = computeFractionalKellyStake(calWinProbs[i], r.currentOdds, 'SIMPLE_GAGNANT', activeCfg);
@@ -594,6 +636,7 @@ export function runWalkForwardEngine(
       race.discipline,
       activePolicy,
       readability.readabilityScore,
+      { livePoolCombis: race.livePoolCombis, realPayouts: race.realPayouts },
     );
 
     let topWinIdx = 0;
@@ -711,6 +754,7 @@ export function runWalkForwardEngine(
               race.discipline,
               undefined,
               readabilityScore,
+              { livePoolCombis: race.livePoolCombis, realPayouts: race.realPayouts },
             )
           : [];
 
@@ -973,12 +1017,18 @@ export function runWalkForwardEngine(
       const model = models[race.discipline];
       touchedDisciplines.add(race.discipline);
       const winnerNum = race.officialOrder[0];
-      const kPlaces = race.runnersCount <= 7 ? 2 : 3;
+      const isSmallField = race.runnersCount <= 7;
+      const kPlaces = isSmallField ? 2 : 3;
       const placeSet = new Set(race.officialOrder.slice(0, kPlaces));
 
       const stepWin = config.learningRate / (1 + model.updates * 0.00055);
-      const stepPlace = (config.learningRate * 1.05) / (1 + model.updates * 0.00050);
+      const activePlaceUpdates = isSmallField ? model.updatesSmall : model.updates;
+      const stepPlace = (config.learningRate * 1.05) / (1 + activePlaceUpdates * 0.00050);
       const l2 = config.l2Lambda;
+
+      const targetPlaceW = isSmallField ? model.placeSmallW : model.placeW;
+      const targetPlaceVel = isSmallField ? model.placeSmallVel : model.placeVel;
+      const targetPlaceCal = isSmallField ? model.placeSmallCal : model.placeCal;
 
       const gradWin = new Array<number>(NUM_FEATURES).fill(0);
       const gradPlace = new Array<number>(NUM_FEATURES).fill(0);
@@ -1003,32 +1053,37 @@ export function runWalkForwardEngine(
         gradPlaceBias += errPlace;
 
         model.winCal.observe(rawWin[i], yWin, r.currentOdds);
-        model.placeCal.observe(rawPlace[i], yPlace, r.currentOdds);
+        targetPlaceCal.observe(rawPlace[i], yPlace, r.currentOdds);
       }
 
       const invN = 1 / Math.max(1, race.runners.length);
       for (let k = 0; k < NUM_FEATURES; k++) {
-        // Keep sparse live-only PMU intelligence priors (18..20) intact on CSV races where those fields do not exist
-        if ((k === 18 || k === 19 || k === 20) && !featurePresent[k]) continue;
+        // Keep sparse live-only PMU intelligence priors (18..20, 25) intact when absent on CSV races
+        if ((k === 18 || k === 19 || k === 20 || k === 25) && !featurePresent[k]) continue;
 
         const auxL2 = k === 0 ? l2 : l2 * 1.35;
         const gW = gradWin[k] + auxL2 * (k === 0 ? model.winW[k] - WIN_MARKET_PRIOR : model.winW[k]);
-        const gP = gradPlace[k] * invN * 4.5 + auxL2 * (k === 0 ? model.placeW[k] - PLACE_MARKET_PRIOR : model.placeW[k]);
+        const gP = gradPlace[k] * invN * 4.5 + auxL2 * (k === 0 ? targetPlaceW[k] - PLACE_MARKET_PRIOR : targetPlaceW[k]);
         model.winVel[k] = beta * model.winVel[k] + (1 - beta) * gW;
-        model.placeVel[k] = beta * model.placeVel[k] + (1 - beta) * gP;
+        targetPlaceVel[k] = beta * targetPlaceVel[k] + (1 - beta) * gP;
 
         model.winW[k] -= stepWin * model.winVel[k];
-        model.placeW[k] -= stepPlace * model.placeVel[k];
+        targetPlaceW[k] -= stepPlace * targetPlaceVel[k];
 
         if (k === 0) {
           model.winW[k] = Math.min(1.35, Math.max(0.86, model.winW[k]));
-          model.placeW[k] = Math.min(1.28, Math.max(0.84, model.placeW[k]));
+          targetPlaceW[k] = Math.min(1.28, Math.max(0.84, targetPlaceW[k]));
         } else {
           model.winW[k] = Math.min(1.2, Math.max(-1.2, model.winW[k]));
-          model.placeW[k] = Math.min(1.2, Math.max(-1.2, model.placeW[k]));
+          targetPlaceW[k] = Math.min(1.2, Math.max(-1.2, targetPlaceW[k]));
         }
       }
-      model.placeBias = Math.min(0.35, Math.max(-0.45, model.placeBias - stepPlace * gradPlaceBias * invN));
+      if (isSmallField) {
+        model.placeSmallBias = Math.min(0.35, Math.max(-0.45, model.placeSmallBias - stepPlace * gradPlaceBias * invN));
+        model.updatesSmall++;
+      } else {
+        model.placeBias = Math.min(0.35, Math.max(-0.45, model.placeBias - stepPlace * gradPlaceBias * invN));
+      }
       model.updates++;
 
       // Closed-loop walk-forward ROI learning: observe candidate calibrated ticket outcomes strictly after Day J completes
@@ -1043,6 +1098,7 @@ export function runWalkForwardEngine(
         race.discipline,
         undefined,
         readabilityScore,
+        { livePoolCombis: race.livePoolCombis, realPayouts: race.realPayouts },
       );
       for (const st of shadowCandidates) {
         const refOdds =
@@ -1058,6 +1114,7 @@ export function runWalkForwardEngine(
     for (const d of touchedDisciplines) {
       models[d].winCal.refitIsotonicPava();
       models[d].placeCal.refitIsotonicPava();
+      models[d].placeSmallCal.refitIsotonicPava();
     }
   }
 

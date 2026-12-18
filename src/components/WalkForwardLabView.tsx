@@ -571,6 +571,34 @@ export function WalkForwardLabView({
               </div>
             </div>
 
+            <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Priorité automatique aux formats à fort taux (courses ouvertes)
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Sur courses ouvertes ou ≥ 13 partants : privilégie Simple Placé, Couplé Placé et 2sur4 et resserre le Simple Gagnant. Activez ou désactivez puis recalculez pour mesurer l’impact réel sur le Track-Record.
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-pressed={config.prioritizeHighHitFormats !== false}
+                onClick={() =>
+                  updateConfig((p) => ({
+                    ...p,
+                    prioritizeHighHitFormats: !(p.prioritizeHighHitFormats !== false),
+                  }))
+                }
+                className={`px-3.5 py-1.5 text-xs font-semibold rounded border shrink-0 cursor-pointer transition-colors ${
+                  config.prioritizeHighHitFormats !== false
+                    ? 'bg-teal-700 hover:bg-teal-800 text-white border-teal-700'
+                    : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                }`}
+              >
+                {config.prioritizeHighHitFormats !== false ? 'Activé' : 'Désactivé'}
+              </button>
+            </div>
+
             <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-slate-800 dark:text-slate-200">

@@ -434,6 +434,7 @@ export function SimulatorView({
     Math.max(0, Math.min(100, Math.round(engineConfig?.stakeScalePct ?? 100))),
   );
   const [savingStakeScale, setSavingStakeScale] = useState(false);
+  const [savingHighHitToggle, setSavingHighHitToggle] = useState(false);
   const stakeScaleTimerRef = useRef<number | null>(null);
   const [raceScenarios, setRaceScenarios] = useState<MultiBetScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
@@ -1378,6 +1379,32 @@ export function SimulatorView({
       void persistStakeScalePct(clamped);
     }, 250);
   };
+
+  const highHitFormatsEnabled = engineConfig?.prioritizeHighHitFormats !== false;
+
+  const handleToggleHighHitFormats = useCallback(async () => {
+    if (!engineConfig || savingHighHitToggle) return;
+    const nextEnabled = !(engineConfig.prioritizeHighHitFormats !== false);
+    setSavingHighHitToggle(true);
+    try {
+      const res = await saveEngineConfig({
+        ...engineConfig,
+        prioritizeHighHitFormats: nextEnabled,
+      });
+      onEngineConfigUpdated?.(res.config, res.summary ?? null);
+      await loadAll();
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Impossible de modifier la priorité aux formats à fort taux.',
+      });
+    } finally {
+      setSavingHighHitToggle(false);
+    }
+  }, [engineConfig, loadAll, onEngineConfigUpdated, savingHighHitToggle]);
 
   const notifyNtfyEnabled =
     engineConfig?.notifyNtfyEnabled ?? simData?.autoBetting?.notifyNtfyEnabled ?? false;
@@ -2331,6 +2358,36 @@ export function SimulatorView({
               ? '0 % : aucune mise recommandée générée (0 €)'
               : `${stakeScaleDraft} % des mises Kelly recommandées sur votre portefeuille 200 €`}
             {savingStakeScale ? ' · Mise à jour...' : ''}
+          </span>
+        </div>
+
+        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Priorité formats haut taux (courses ouvertes) :
+            </span>
+            <button
+              type="button"
+              disabled={!engineConfig || savingHighHitToggle}
+              onClick={() => void handleToggleHighHitFormats()}
+              aria-pressed={highHitFormatsEnabled}
+              className={`px-3 py-1 text-xs font-semibold rounded border cursor-pointer transition-colors disabled:opacity-50 ${
+                highHitFormatsEnabled
+                  ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700'
+                  : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+              }`}
+            >
+              {savingHighHitToggle
+                ? 'Mise à jour...'
+                : highHitFormatsEnabled
+                  ? 'Activé (Placé / Couplé Placé / 2sur4)'
+                  : 'Désactivé (Mode standard)'}
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            {highHitFormatsEnabled
+              ? 'Favorise les tickets à fort taux de réussite et resserre le Gagnant quand la course est ouverte.'
+              : 'Désactivé : aucune priorité automatique appliquée entre formats sur courses ouvertes.'}
           </span>
         </div>
       </div>

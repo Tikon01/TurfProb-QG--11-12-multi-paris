@@ -104,6 +104,7 @@ export interface SanitizedEngineSettingsPayload {
   autoLossLimitPct?: number;
   notifyNtfyEnabled?: boolean;
   notifyNtfyTopic?: string;
+  prioritizeHighHitFormats?: boolean;
   configSavedAt: string;
   userCustomized: boolean;
 }
@@ -187,6 +188,9 @@ export function sanitizeEngineSettingsForFirestore(
   if (typeof cfg.notifyNtfyTopic === 'string') {
     const trimmed = cfg.notifyNtfyTopic.trim().slice(0, 64);
     out.notifyNtfyTopic = /^[a-zA-Z0-9_-]{6,64}$/.test(trimmed) ? trimmed : '';
+  }
+  if (typeof cfg.prioritizeHighHitFormats === 'boolean') {
+    out.prioritizeHighHitFormats = cfg.prioritizeHighHitFormats;
   }
 
   return out;

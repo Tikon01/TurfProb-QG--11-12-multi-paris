@@ -335,6 +335,9 @@ export async function loadCloudWorkspace(user: User): Promise<LoadedCloudWorkspa
         ...(typeof raw.notifyNtfyTopic === 'string'
           ? { notifyNtfyTopic: raw.notifyNtfyTopic }
           : {}),
+        ...(typeof raw.prioritizeHighHitFormats === 'boolean'
+          ? { prioritizeHighHitFormats: raw.prioritizeHighHitFormats }
+          : {}),
       };
     }
 

@@ -29,6 +29,7 @@ import {
 import {
   ALL_FORMATS,
   computeFractionalKellyStake,
+  resolveRealPayoutReturn,
 } from './server/engine/exoticsKelly.ts';
 import {
   ALL_PMU_FORMATS,
@@ -402,6 +403,7 @@ function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
     Math.abs((cfg.autoLossLimitPct ?? DEFAULT_ENGINE_CONFIG.autoLossLimitPct!) - DEFAULT_ENGINE_CONFIG.autoLossLimitPct!) > 1e-6 ||
     (cfg.notifyNtfyEnabled ?? false) !== (DEFAULT_ENGINE_CONFIG.notifyNtfyEnabled ?? false) ||
     (cfg.notifyNtfyTopic ?? '') !== (DEFAULT_ENGINE_CONFIG.notifyNtfyTopic ?? '') ||
+    (cfg.prioritizeHighHitFormats ?? true) !== (DEFAULT_ENGINE_CONFIG.prioritizeHighHitFormats ?? true) ||
     cfg.enabledFormats.length !== DEFAULT_ENGINE_CONFIG.enabledFormats.length ||
     cfg.enabledFormats.some((f) => !DEFAULT_ENGINE_CONFIG.enabledFormats.includes(f))
   );
@@ -1730,6 +1732,10 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
       typeof raw.notifyNtfyTopic === 'string'
         ? sanitizeNtfyTopic(raw.notifyNtfyTopic)
         : currentConfig.notifyNtfyTopic ?? '',
+    prioritizeHighHitFormats:
+      typeof raw.prioritizeHighHitFormats === 'boolean'
+        ? raw.prioritizeHighHitFormats
+        : currentConfig.prioritizeHighHitFormats ?? true,
   };
 }
 
@@ -1957,11 +1963,24 @@ function settleSimulationBet(
     effectiveRunnersCount,
     Boolean(detail.isEventRace),
   );
-  const netProfit = Number((res.payoutReturn - stake).toFixed(2));
+  const rawRace = engineResult?.rawRaceById.get(detail.raceId);
+  const realReturn =
+    res.won && rawRace?.realPayouts
+      ? resolveRealPayoutReturn(
+          format,
+          selection,
+          stake,
+          detail.officialOrder,
+          effectiveRunnersCount,
+          rawRace.realPayouts,
+        )
+      : null;
+  const payoutReturn = realReturn ?? res.payoutReturn;
+  const netProfit = Number((payoutReturn - stake).toFixed(2));
   return {
     status: res.won ? 'WON' : 'LOST',
     winRank: res.winRank,
-    payoutReturn: res.payoutReturn,
+    payoutReturn,
     netProfit,
   };
 }
