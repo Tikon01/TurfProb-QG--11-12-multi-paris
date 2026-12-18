@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { RefreshCw, RotateCcw, Save } from 'lucide-react';
+import { ChevronDown, ChevronUp, RefreshCw, RotateCcw, Save } from 'lucide-react';
 import type { BetFormat, EngineConfig, MultiBetRiskProfile, TrackRecordSummary } from '../types/turf';
 import {
   fetchSimulationBets,
@@ -62,6 +62,7 @@ export function WalkForwardLabView({
   const [simLossCurrent, setSimLossCurrent] = useState<number>(0);
   const [simLossTriggerFloor, setSimLossTriggerFloor] = useState<number | null>(null);
   const [resettingLossLimit, setResettingLossLimit] = useState<boolean>(false);
+  const [multiBetExpanded, setMultiBetExpanded] = useState<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveSeqRef = useRef(0);
   const pendingSaveRef = useRef(false);
@@ -1011,9 +1012,14 @@ export function WalkForwardLabView({
         </div>
       </section>
 
-      {/* Section 3: Multi-Paris, Dutching & Gestion de Risque Quotidien */}
-      <section className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-4">
+      {/* Section 3: Multi-Paris, Dutching & Gestion de Risque Quotidien (Réduit par défaut) */}
+      <section className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setMultiBetExpanded((prev) => !prev)}
+          aria-expanded={multiBetExpanded}
+          className="w-full p-6 text-left flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
+        >
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               Optimisation Multi-Paris, Dutching &amp; Risque Quotidien
@@ -1023,9 +1029,22 @@ export function WalkForwardLabView({
               Réduit Flexi, Kelly Multi-Issues et Stop-Loss journalier).
             </p>
           </div>
-        </div>
+          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap shrink-0 self-start sm:self-center">
+            {multiBetExpanded ? (
+              <>
+                Réduire <ChevronUp className="w-3.5 h-3.5" />
+              </>
+            ) : (
+              <>
+                Déployer <ChevronDown className="w-3.5 h-3.5" />
+              </>
+            )}
+          </span>
+        </button>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {multiBetExpanded && (
+          <div className="px-6 pb-6 pt-5 border-t border-slate-100 dark:border-slate-800">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
@@ -1180,7 +1199,9 @@ export function WalkForwardLabView({
               />
             </div>
           </div>
-        </div>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

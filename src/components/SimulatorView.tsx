@@ -3912,7 +3912,7 @@ export function SimulatorView({
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 <Layers className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-                Scénarios Multi-Paris &amp; Dutching sur R{raceDetail.reunionNum}C{raceDetail.courseNum}{' '}
+                Optimisation Multi-Paris &amp; Dutching sur R{raceDetail.reunionNum}C{raceDetail.courseNum}{' '}
                 {raceDetail.hippodrome} (1 clic)
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
