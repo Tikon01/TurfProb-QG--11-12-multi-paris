@@ -88,6 +88,7 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   notifyNtfyEnabled: false,
   notifyNtfyTopic: '',
   prioritizeHighHitFormats: true,
+  antiLateDriftFilter: false,
 };
 
 interface DisciplineModel {

@@ -430,6 +430,16 @@ export function buildMultiBetTickets(
   const highHitPriorityOnOpen =
     config.prioritizeHighHitFormats !== false &&
     (readabilityScore < 52 || effectiveRunnersCount >= 13);
+  const antiLateDrift = config.antiLateDriftFilter === true;
+
+  // Anti-late-drift guard: avoids false positive EV caused by sharp odds drift near post time (T-30 -> T-5 -> Direct)
+  const hasLateDriftTrap = (r: RunnerPrediction): boolean => {
+    const lateWin = r.signals.lateSteam + 1.15 * r.signals.finalSteam;
+    if (lateWin <= -0.14) return true;
+    if (r.signals.finalSteam <= -0.11 && r.signals.driftTotal < 0.12) return true;
+    if (r.signals.marketTag === 'DRIFTER' && r.signals.lateSteam + r.signals.finalSteam <= -0.04) return true;
+    return false;
+  };
 
   const openness = getOpennessRatio(config);
   const userMinBetProb = Math.max(
@@ -512,6 +522,7 @@ export function buildMultiBetTickets(
     if (effectiveRunnersCount < spec.minRunners) return false;
     if (spec.requiresEventRace && !isEventRace) return false;
     if (modelProb < userMinBetProb) return false;
+    if (antiLateDrift && idxs.some((i) => hasLateDriftTrap(runners[i]))) return false;
 
     let effectiveMinEv = minEv;
     let stakeScale = 1;
@@ -607,6 +618,7 @@ export function buildMultiBetTickets(
       if (r.signals.trainerAdvice === 'NEGATIF' && openness < 0.85) continue;
       if (r.signals.daiRisk > lerp(0.32, 0.40, openness)) continue;
       if (r.signals.driftTotal <= -0.30 && r.signals.lateSteam <= 0 && openness < 0.75) continue;
+      if (antiLateDrift && hasLateDriftTrap(r)) continue;
 
       const ev = winProbs[i] * r.currentOdds - 1;
       const consensus = consensusOf(r);
@@ -694,6 +706,7 @@ export function buildMultiBetTickets(
       const consensus = consensusOf(r);
       const consistency = r.signals.consistencyScore ?? 0;
       const ev = rawPlace[i] * r.estPlaceOdds - 1;
+      if (antiLateDrift && hasLateDriftTrap(r)) continue;
       if (r.signals.marketTag === 'DRIFTER' && !(openness >= 0.75 && ev >= config.minEvPlace + 0.05)) {
         continue;
       }
@@ -766,15 +779,18 @@ export function buildMultiBetTickets(
   }
 
   // Rank contenders using calibrated win+place strength modulated by multi-signal consensus & consistency
-  const topByPlace = runners
+  const rankedByPlaceAll = runners
     .map((r, i) => ({
       i,
+      driftTrap: hasLateDriftTrap(r),
       score:
         (0.45 * winProbs[i] + 0.55 * placeStrengths[i]) *
         (0.92 + 0.0016 * consensusOf(r) + 0.03 * (r.signals.consistencyScore ?? 0)) *
         (r.signals.daiRisk > 0.38 ? 0.82 : 1.0),
     }))
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => b.score - a.score);
+  const filteredTop = antiLateDrift ? rankedByPlaceAll.filter((x) => !x.driftTrap) : rankedByPlaceAll;
+  const topByPlace = (filteredTop.length >= 5 ? filteredTop : rankedByPlaceAll)
     .slice(0, Math.min(8, n))
     .map((x) => x.i);
 
@@ -785,8 +801,9 @@ export function buildMultiBetTickets(
       p: rawPlace[i],
       dai: r.signals.daiRisk,
       cons: r.signals.consistencyScore ?? 0,
+      driftTrap: hasLateDriftTrap(r),
     }))
-    .filter((x) => x.p >= 0.17 && x.placeEv > 0.05 && x.dai <= 0.30 && x.cons >= -0.25)
+    .filter((x) => (!antiLateDrift || !x.driftTrap) && x.p >= 0.17 && x.placeEv > 0.05 && x.dai <= 0.30 && x.cons >= -0.25)
     .sort((a, b) => b.placeEv - a.placeEv)
     .slice(0, 2)
     .map((x) => x.i);

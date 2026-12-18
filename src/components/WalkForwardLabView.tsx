@@ -599,6 +599,34 @@ export function WalkForwardLabView({
               </button>
             </div>
 
+            <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Filtre anti-dérive tardive
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Écarte les chevaux en dérive marquée entre T-30, T-5 et le départ afin d’éviter les faux signaux d’EV gonflés par la hausse tardive des cotes. Activez ou désactivez puis recalculez pour vérifier l’efficacité.
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-pressed={config.antiLateDriftFilter === true}
+                onClick={() =>
+                  updateConfig((p) => ({
+                    ...p,
+                    antiLateDriftFilter: !(p.antiLateDriftFilter === true),
+                  }))
+                }
+                className={`px-3.5 py-1.5 text-xs font-semibold rounded border shrink-0 cursor-pointer transition-colors ${
+                  config.antiLateDriftFilter === true
+                    ? 'bg-teal-700 hover:bg-teal-800 text-white border-teal-700'
+                    : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                }`}
+              >
+                {config.antiLateDriftFilter === true ? 'Activé' : 'Désactivé'}
+              </button>
+            </div>
+
             <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-slate-800 dark:text-slate-200">

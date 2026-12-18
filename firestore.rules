@@ -64,7 +64,7 @@ service cloud.firestore {
           'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
           'autoValidatePreStart', 'autoValidateLeadSeconds',
           'maxDailyAutoStakeEur', 'autoLossLimitPct',
-          'notifyNtfyEnabled', 'notifyNtfyTopic', 'prioritizeHighHitFormats',
+          'notifyNtfyEnabled', 'notifyNtfyTopic', 'prioritizeHighHitFormats', 'antiLateDriftFilter',
           'configSavedAt', 'userCustomized', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string
@@ -106,6 +106,7 @@ service cloud.firestore {
         && (!('notifyNtfyEnabled' in data) || data.notifyNtfyEnabled is bool)
         && (!('notifyNtfyTopic' in data) || (data.notifyNtfyTopic is string && data.notifyNtfyTopic.size() <= 64 && data.notifyNtfyTopic.matches('^$|^[a-zA-Z0-9_\\-]{6,64}$')))
         && (!('prioritizeHighHitFormats' in data) || data.prioritizeHighHitFormats is bool)
+        && (!('antiLateDriftFilter' in data) || data.antiLateDriftFilter is bool)
         && data.configSavedAt is string && data.configSavedAt.size() <= 40
         && data.userCustomized is bool
         && data.createdAt is timestamp
@@ -219,7 +220,7 @@ service cloud.firestore {
             'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
             'autoValidatePreStart', 'autoValidateLeadSeconds',
             'maxDailyAutoStakeEur', 'autoLossLimitPct',
-            'notifyNtfyEnabled', 'notifyNtfyTopic', 'prioritizeHighHitFormats',
+            'notifyNtfyEnabled', 'notifyNtfyTopic', 'prioritizeHighHitFormats', 'antiLateDriftFilter',
             'configSavedAt', 'userCustomized', 'updatedAt'
           ]);
 

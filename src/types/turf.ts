@@ -58,6 +58,7 @@ export interface EngineConfig {
   notifyNtfyEnabled?: boolean;
   notifyNtfyTopic?: string;
   prioritizeHighHitFormats?: boolean;
+  antiLateDriftFilter?: boolean;
 }
 
 export type TacticalRole =

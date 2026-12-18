@@ -404,6 +404,7 @@ function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
     (cfg.notifyNtfyEnabled ?? false) !== (DEFAULT_ENGINE_CONFIG.notifyNtfyEnabled ?? false) ||
     (cfg.notifyNtfyTopic ?? '') !== (DEFAULT_ENGINE_CONFIG.notifyNtfyTopic ?? '') ||
     (cfg.prioritizeHighHitFormats ?? true) !== (DEFAULT_ENGINE_CONFIG.prioritizeHighHitFormats ?? true) ||
+    (cfg.antiLateDriftFilter ?? false) !== (DEFAULT_ENGINE_CONFIG.antiLateDriftFilter ?? false) ||
     cfg.enabledFormats.length !== DEFAULT_ENGINE_CONFIG.enabledFormats.length ||
     cfg.enabledFormats.some((f) => !DEFAULT_ENGINE_CONFIG.enabledFormats.includes(f))
   );
@@ -1736,6 +1737,10 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
       typeof raw.prioritizeHighHitFormats === 'boolean'
         ? raw.prioritizeHighHitFormats
         : currentConfig.prioritizeHighHitFormats ?? true,
+    antiLateDriftFilter:
+      typeof raw.antiLateDriftFilter === 'boolean'
+        ? raw.antiLateDriftFilter
+        : currentConfig.antiLateDriftFilter ?? false,
   };
 }
 

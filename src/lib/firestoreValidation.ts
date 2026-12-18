@@ -105,6 +105,7 @@ export interface SanitizedEngineSettingsPayload {
   notifyNtfyEnabled?: boolean;
   notifyNtfyTopic?: string;
   prioritizeHighHitFormats?: boolean;
+  antiLateDriftFilter?: boolean;
   configSavedAt: string;
   userCustomized: boolean;
 }
@@ -191,6 +192,9 @@ export function sanitizeEngineSettingsForFirestore(
   }
   if (typeof cfg.prioritizeHighHitFormats === 'boolean') {
     out.prioritizeHighHitFormats = cfg.prioritizeHighHitFormats;
+  }
+  if (typeof cfg.antiLateDriftFilter === 'boolean') {
+    out.antiLateDriftFilter = cfg.antiLateDriftFilter;
   }
 
   return out;

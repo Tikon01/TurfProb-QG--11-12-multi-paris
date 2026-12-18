@@ -70,6 +70,7 @@ test('firestore.rules enforces Eight Pillars security invariants', () => {
   assert.match(rules, /'oddsAtBet'/);
   assert.match(rules, /'modelProb'/);
   assert.match(rules, /'prioritizeHighHitFormats'/);
+  assert.match(rules, /'antiLateDriftFilter'/);
   assert.match(rules, /allow list: if isOwner\(userId\) && existing\(\)\.ownerId == request\.auth\.uid;/);
 
   for (const colPath of Object.keys(blueprint.firestore)) {
@@ -101,12 +102,19 @@ test('EngineSettings sanitization enforces 200€ default and 0-100% stakeScaleP
 
   const zeroScale = sanitizeEngineSettingsForFirestore(
     'user_123',
-    { ...baseCfg, bankroll: 200, stakeScalePct: -15, prioritizeHighHitFormats: false },
+    {
+      ...baseCfg,
+      bankroll: 200,
+      stakeScalePct: -15,
+      prioritizeHighHitFormats: false,
+      antiLateDriftFilter: true,
+    },
     '2026-12-17T00:00:00.000Z',
     true,
   );
   assert.equal(zeroScale.stakeScalePct, 0);
   assert.equal(zeroScale.prioritizeHighHitFormats, false);
+  assert.equal(zeroScale.antiLateDriftFilter, true);
 });
 
 test('Dirty Dozen payload validation rejects adversarial mutations', () => {

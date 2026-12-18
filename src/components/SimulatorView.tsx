@@ -435,6 +435,7 @@ export function SimulatorView({
   );
   const [savingStakeScale, setSavingStakeScale] = useState(false);
   const [savingHighHitToggle, setSavingHighHitToggle] = useState(false);
+  const [savingAntiDriftToggle, setSavingAntiDriftToggle] = useState(false);
   const stakeScaleTimerRef = useRef<number | null>(null);
   const [raceScenarios, setRaceScenarios] = useState<MultiBetScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
@@ -1405,6 +1406,32 @@ export function SimulatorView({
       setSavingHighHitToggle(false);
     }
   }, [engineConfig, loadAll, onEngineConfigUpdated, savingHighHitToggle]);
+
+  const antiDriftFilterEnabled = engineConfig?.antiLateDriftFilter === true;
+
+  const handleToggleAntiDriftFilter = useCallback(async () => {
+    if (!engineConfig || savingAntiDriftToggle) return;
+    const nextEnabled = !(engineConfig.antiLateDriftFilter === true);
+    setSavingAntiDriftToggle(true);
+    try {
+      const res = await saveEngineConfig({
+        ...engineConfig,
+        antiLateDriftFilter: nextEnabled,
+      });
+      onEngineConfigUpdated?.(res.config, res.summary ?? null);
+      await loadAll();
+    } catch (err) {
+      setRecFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Impossible de modifier le filtre anti-dérive tardive.',
+      });
+    } finally {
+      setSavingAntiDriftToggle(false);
+    }
+  }, [engineConfig, loadAll, onEngineConfigUpdated, savingAntiDriftToggle]);
 
   const notifyNtfyEnabled =
     engineConfig?.notifyNtfyEnabled ?? simData?.autoBetting?.notifyNtfyEnabled ?? false;
@@ -2388,6 +2415,36 @@ export function SimulatorView({
             {highHitFormatsEnabled
               ? 'Favorise les tickets à fort taux de réussite et resserre le Gagnant quand la course est ouverte.'
               : 'Désactivé : aucune priorité automatique appliquée entre formats sur courses ouvertes.'}
+          </span>
+        </div>
+
+        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Filtre anti-dérive tardive :
+            </span>
+            <button
+              type="button"
+              disabled={!engineConfig || savingAntiDriftToggle}
+              onClick={() => void handleToggleAntiDriftFilter()}
+              aria-pressed={antiDriftFilterEnabled}
+              className={`px-3 py-1 text-xs font-semibold rounded border cursor-pointer transition-colors disabled:opacity-50 ${
+                antiDriftFilterEnabled
+                  ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700'
+                  : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+              }`}
+            >
+              {savingAntiDriftToggle
+                ? 'Mise à jour...'
+                : antiDriftFilterEnabled
+                  ? 'Activé (Écarte les dérives T-30→Direct)'
+                  : 'Désactivé (Sans filtre)'}
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            {antiDriftFilterEnabled
+              ? 'Écarte les chevaux dont la cote grimpe nettement avant le départ pour éviter les faux signaux de valeur.'
+              : 'Désactivé : aucune exclusion sur les chevaux subissant une dérive tardive de cote.'}
           </span>
         </div>
       </div>

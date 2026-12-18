@@ -338,6 +338,9 @@ export async function loadCloudWorkspace(user: User): Promise<LoadedCloudWorkspa
         ...(typeof raw.prioritizeHighHitFormats === 'boolean'
           ? { prioritizeHighHitFormats: raw.prioritizeHighHitFormats }
           : {}),
+        ...(typeof raw.antiLateDriftFilter === 'boolean'
+          ? { antiLateDriftFilter: raw.antiLateDriftFilter }
+          : {}),
       };
     }
 
