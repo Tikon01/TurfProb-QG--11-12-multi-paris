@@ -53,7 +53,7 @@ export class WalkForwardCalibrator {
   private bracketBias: Map<OddsBracket, { sumPred: number; sumY: number; count: number }> = new Map();
   private totalSamples = 0;
 
-  constructor(private readonly minLogit: number = -5.5, private readonly maxLogit: number = 1.6) {
+  constructor(private readonly minLogit: number = -5.5, private readonly maxLogit: number = 2.6) {
     for (const b of ODDS_BRACKETS) {
       const bins: IsoBin[] = [];
       for (let i = 0; i < ISO_BIN_COUNT; i++) {
@@ -74,11 +74,11 @@ export class WalkForwardCalibrator {
 
   public calibrate(rawProb: number, odds: number, mode: 'NONE' | 'PLATT' | 'PLATT_ISOTONIC'): number {
     const pClamped = clampProb(rawProb);
-    if (mode === 'NONE' || this.totalSamples < 120) {
+    if (mode === 'NONE' || this.totalSamples < 80) {
       return pClamped;
     }
 
-    // Step 1: Platt scaling on raw logit (gently regularized toward identity)
+    // Step 1: Platt scaling on raw logit with regularized slope/intercept adaptation
     const z = logit(pClamped);
     const pPlatt = clampProb(sigmoid(this.plattA * z + this.plattB));
 
@@ -86,15 +86,57 @@ export class WalkForwardCalibrator {
       return pPlatt;
     }
 
-    // Step 2: PAVA Isotonic calibration per odds bracket (strictly monotonic, zero linear tail distortion)
+    // Step 2: Empirical-Bayes per-odds-bracket mean calibration (eliminates favorite overconfidence cleanly)
     const bracket = getOddsBracket(odds);
+    const bias = this.bracketBias.get(bracket)!;
+    let zAdj = logit(pPlatt);
+    if (bias.count >= 25) {
+      const meanPred = clampProb(bias.sumPred / bias.count);
+      const meanY = clampProb(bias.sumY / bias.count);
+      const logitShift = Math.max(-0.65, Math.min(0.65, logit(meanY) - logit(meanPred)));
+      const shrink = (bias.count / (bias.count + 95)) * 0.88;
+      zAdj += shrink * logitShift;
+    }
+
+    // Step 3: Strictly monotonic PAVA residual shape refinement indexed consistently on pPlatt (no double-counting bracket mean)
     const bins = this.bracketBins.get(bracket)!;
     const idx = this.getBinIndex(pPlatt);
     const bin = bins[idx];
+    if (bin.count >= 18) {
+      const binMeanPred = clampProb(bin.sumPred / bin.count);
+      const bracketShiftApprox =
+        bias.count >= 25
+          ? logit(clampProb(bias.sumY / bias.count)) - logit(clampProb(bias.sumPred / bias.count))
+          : 0;
+      const rawBinDelta = logit(clampProb(bin.isoVal)) - logit(binMeanPred) - bracketShiftApprox;
+      const clampedDelta = Math.max(-0.22, Math.min(0.22, rawBinDelta));
+      const isoWeight = (bin.count / (bin.count + 220)) * 0.30;
+      zAdj += isoWeight * clampedDelta;
+    }
 
-    const isoWeight = (bin.count / (bin.count + 340)) * 0.42;
-    const pIso = (1 - isoWeight) * pPlatt + isoWeight * bin.isoVal;
-    return clampProb(pIso);
+    return clampProb(sigmoid(zAdj));
+  }
+
+  /**
+   * 90-day exponential recency half-life so Platt + Isotonic calibration tracks seasonal PMU regime shifts
+   * (e.g. Winter Vincennes/Cagnes/Pau vs Summer Deauville/Enghien) without forgetting baseline structure.
+   */
+  public decayDay(daysElapsed = 1): void {
+    const dt = Math.max(0, Math.min(45, daysElapsed));
+    if (dt <= 0) return;
+    const factor = Math.max(0.65, Math.pow(0.5, dt / 90));
+    for (const bias of this.bracketBias.values()) {
+      bias.sumPred *= factor;
+      bias.sumY *= factor;
+      bias.count *= factor;
+    }
+    for (const bins of this.bracketBins.values()) {
+      for (let i = 0; i < bins.length; i++) {
+        bins[i].sumPred *= factor;
+        bins[i].sumY *= factor;
+        bins[i].count *= factor;
+      }
+    }
   }
 
   /**
@@ -105,12 +147,12 @@ export class WalkForwardCalibrator {
     const z = logit(pClamped);
     const pPlatt = sigmoid(this.plattA * z + this.plattB);
 
-    // L2-regularized online Platt gradient step
-    const lr = 0.008 / (1 + this.totalSamples * 0.00022);
+    // L2-regularized online Platt gradient step with seasonal adaptability floor (0.0028)
+    const lr = Math.max(0.0028, 0.011 / Math.sqrt(1 + this.totalSamples * 0.0012));
     const err = pPlatt - outcome;
-    const l2 = 0.06;
-    this.plattA = Math.min(1.26, Math.max(0.84, this.plattA - lr * (err * z + l2 * (this.plattA - 1.0))));
-    this.plattB = Math.min(0.42, Math.max(-0.42, this.plattB - lr * (err + l2 * this.plattB)));
+    const l2 = 0.022;
+    this.plattA = Math.min(1.35, Math.max(0.72, this.plattA - lr * (err * z + l2 * (this.plattA - 1.0))));
+    this.plattB = Math.min(0.50, Math.max(-0.50, this.plattB - lr * (err + l2 * this.plattB)));
 
     const bracket = getOddsBracket(odds);
     const bias = this.bracketBias.get(bracket)!;
@@ -135,8 +177,8 @@ export class WalkForwardCalibrator {
       const bins = this.bracketBins.get(bracket)!;
       const blocks: Array<{ indices: number[]; sumY: number; weight: number }> = [];
       for (let i = 0; i < bins.length; i++) {
-        if (bins[i].count === 0) continue;
-        const priorW = 55;
+        if (bins[i].count <= 0.01) continue;
+        const priorW = 50;
         const meanP = bins[i].sumPred / bins[i].count;
         blocks.push({
           indices: [i],

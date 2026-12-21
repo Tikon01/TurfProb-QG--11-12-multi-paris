@@ -432,16 +432,17 @@ export function SimulatorView({
   const [savingLeadSec, setSavingLeadSec] = useState(false);
   const leadSaveTimerRef = useRef<number | null>(null);
   const [stakeScaleDraft, setStakeScaleDraft] = useState<number>(() =>
-    Math.max(0, Math.min(100, Math.round(engineConfig?.stakeScalePct ?? 100))),
+    Math.max(0, Math.min(300, Math.round(engineConfig?.stakeScalePct ?? 100))),
   );
   const [savingStakeScale, setSavingStakeScale] = useState(false);
+  const stakeScaleTimerRef = useRef<number | null>(null);
   const [savingHighHitToggle, setSavingHighHitToggle] = useState(false);
   const [savingAntiDriftToggle, setSavingAntiDriftToggle] = useState(false);
-  const stakeScaleTimerRef = useRef<number | null>(null);
   const [raceScenarios, setRaceScenarios] = useState<MultiBetScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
   const [placingScenarioId, setPlacingScenarioId] = useState<string | null>(null);
   const [scenariosExpanded, setScenariosExpanded] = useState(false);
+  const [recommendedListExpanded, setRecommendedListExpanded] = useState(false);
   const [resettingLossLimit, setResettingLossLimit] = useState(false);
   const [ntfyPanelOpen, setNtfyPanelOpen] = useState(false);
   const [ntfyTopicDraft, setNtfyTopicDraft] = useState<string>(() => engineConfig?.notifyNtfyTopic ?? '');
@@ -958,6 +959,7 @@ export function SimulatorView({
             t.format,
             t.selection.length,
             configBankroll,
+            simData?.wallet?.currentBankroll,
           ),
         }))
         .filter(
@@ -1004,7 +1006,7 @@ export function SimulatorView({
     }
     rows.sort((a, b) => compareUpcomingFirst(a.race, b.race));
     return rows;
-  }, [recommendedRaceDetails, placedSignaturesByRace, nowMs, engineConfig?.bankroll]);
+  }, [recommendedRaceDetails, placedSignaturesByRace, nowMs, engineConfig?.bankroll, simData?.wallet?.currentBankroll]);
 
   const selectedRaceRecRow = useMemo(
     () => recommendedRows.find((r) => r.race.raceId === raceDetail?.raceId) || null,
@@ -1295,22 +1297,10 @@ export function SimulatorView({
     setLeadSecDraft(autoBetLeadSec);
   }, [autoBetLeadSec]);
 
-  const persistedStakeScalePct = Math.max(
-    0,
-    Math.min(100, Math.round(engineConfig?.stakeScalePct ?? 100)),
-  );
-
-  useEffect(() => {
-    setStakeScaleDraft(persistedStakeScalePct);
-  }, [persistedStakeScalePct]);
-
   useEffect(() => {
     return () => {
       if (leadSaveTimerRef.current !== null) {
         window.clearTimeout(leadSaveTimerRef.current);
-      }
-      if (stakeScaleTimerRef.current !== null) {
-        window.clearTimeout(stakeScaleTimerRef.current);
       }
     };
   }, []);
@@ -1351,10 +1341,27 @@ export function SimulatorView({
     }, 250);
   };
 
+  const persistedStakeScalePct = Math.max(
+    0,
+    Math.min(300, Math.round(engineConfig?.stakeScalePct ?? 100)),
+  );
+
+  useEffect(() => {
+    setStakeScaleDraft(persistedStakeScalePct);
+  }, [persistedStakeScalePct]);
+
+  useEffect(() => {
+    return () => {
+      if (stakeScaleTimerRef.current !== null) {
+        window.clearTimeout(stakeScaleTimerRef.current);
+      }
+    };
+  }, []);
+
   const persistStakeScalePct = useCallback(
     async (nextPct: number) => {
       if (!engineConfig) return;
-      const clamped = Math.max(0, Math.min(100, Math.round(nextPct)));
+      const clamped = Math.max(0, Math.min(300, Math.round(nextPct)));
       setSavingStakeScale(true);
       try {
         const res = await saveEngineConfig({
@@ -1375,16 +1382,21 @@ export function SimulatorView({
     [engineConfig, loadAll, onEngineConfigUpdated],
   );
 
-  const handleStakeScaleChange = (nextPct: number) => {
-    const clamped = Math.max(0, Math.min(100, Math.round(nextPct)));
+  const handleStakeScaleChange = (nextPct: number, immediate = false) => {
+    const clamped = Math.max(0, Math.min(300, Math.round(nextPct)));
     setStakeScaleDraft(clamped);
     if (stakeScaleTimerRef.current !== null) {
       window.clearTimeout(stakeScaleTimerRef.current);
-    }
-    stakeScaleTimerRef.current = window.setTimeout(() => {
       stakeScaleTimerRef.current = null;
+    }
+    if (immediate) {
       void persistStakeScalePct(clamped);
-    }, 250);
+    } else {
+      stakeScaleTimerRef.current = window.setTimeout(() => {
+        stakeScaleTimerRef.current = null;
+        void persistStakeScalePct(clamped);
+      }, 250);
+    }
   };
 
   const highHitFormatsEnabled = engineConfig?.prioritizeHighHitFormats !== false;
@@ -2304,7 +2316,7 @@ export function SimulatorView({
             </div>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
               {autoBetEnabled
-                ? `Validation auto et notifications actives dans les ${leadSecDraft} s avant départ (1 notif par pari validé)`
+                ? `Validation auto et notifications ciblées à T-${leadSecDraft} s avant départ (fenêtre stricte T-${leadSecDraft} s → T-${Math.max(25, leadSecDraft - 35)} s, jamais au départ)`
                 : 'Validation auto et notifications pré-départ désactivées (validation manuelle uniquement)'}
               {savingLeadSec ? ' · Enregistrement...' : ''}.
             </span>
@@ -2340,58 +2352,6 @@ export function SimulatorView({
               )}
             </div>
           )}
-        </div>
-
-        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
-            <label
-              htmlFor="sim-stake-scale-slider"
-              className="text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
-            >
-              Mises souhaitées Prob QG :
-            </label>
-            <div className="flex items-center gap-3 flex-1 max-w-md min-w-[220px]">
-              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">0 %</span>
-              <input
-                id="sim-stake-scale-slider"
-                type="range"
-                min={0}
-                max={100}
-                step={5}
-                disabled={!engineConfig}
-                value={stakeScaleDraft}
-                onChange={(e) => handleStakeScaleChange(Number(e.target.value))}
-                className="w-full accent-emerald-700 cursor-pointer disabled:opacity-50"
-              />
-              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">100 %</span>
-              <span className="font-mono-num text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0 min-w-[90px] text-right">
-                {stakeScaleDraft} %
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {([0, 25, 50, 75, 100] as const).map((pct) => (
-                <button
-                  key={pct}
-                  type="button"
-                  disabled={!engineConfig}
-                  onClick={() => handleStakeScaleChange(pct)}
-                  className={`px-2 py-0.5 text-[11px] font-mono-num rounded border cursor-pointer transition-colors disabled:opacity-50 ${
-                    stakeScaleDraft === pct
-                      ? 'bg-emerald-700 text-white border-emerald-700'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-400'
-                  }`}
-                >
-                  {pct}%
-                </button>
-              ))}
-            </div>
-          </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            {stakeScaleDraft <= 0
-              ? '0 % : aucune mise recommandée générée (0 €)'
-              : `${stakeScaleDraft} % des mises Kelly recommandées sur votre portefeuille 200 €`}
-            {savingStakeScale ? ' · Mise à jour...' : ''}
-          </span>
         </div>
 
         <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
@@ -2451,6 +2411,71 @@ export function SimulatorView({
             {antiDriftFilterEnabled
               ? 'Écarte les chevaux dont la cote grimpe nettement avant le départ pour éviter les faux signaux de valeur.'
               : 'Désactivé : aucune exclusion sur les chevaux subissant une dérive tardive de cote.'}
+          </span>
+        </div>
+
+        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
+            <label
+              htmlFor="sim-stake-scale-slider"
+              className="text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
+            >
+              Ajustement des mises jouées :
+            </label>
+            <div className="flex items-center gap-2.5 flex-1 max-w-md min-w-[220px]">
+              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">0 %</span>
+              <input
+                id="sim-stake-scale-slider"
+                type="range"
+                min={0}
+                max={300}
+                step={5}
+                disabled={!engineConfig}
+                value={stakeScaleDraft}
+                onChange={(e) => handleStakeScaleChange(Number(e.target.value), false)}
+                className="w-full accent-emerald-700 cursor-pointer disabled:opacity-50"
+              />
+              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">300 %</span>
+              <span
+                className={`font-mono-num text-xs font-bold whitespace-nowrap shrink-0 min-w-[82px] text-right ${
+                  stakeScaleDraft === 0
+                    ? 'text-rose-700 dark:text-rose-400'
+                    : stakeScaleDraft > 100
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                }`}
+              >
+                {stakeScaleDraft} % (×{(stakeScaleDraft / 100).toFixed(2)})
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1 shrink-0">
+              {([50, 75, 100, 150, 200, 300] as const).map((pct) => (
+                <button
+                  key={pct}
+                  type="button"
+                  disabled={!engineConfig || savingStakeScale}
+                  onClick={() => handleStakeScaleChange(pct, true)}
+                  className={`px-2 py-0.5 text-[11px] font-mono-num font-medium rounded border cursor-pointer transition-colors disabled:opacity-50 ${
+                    stakeScaleDraft === pct
+                      ? 'bg-emerald-700 text-white border-emerald-700'
+                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {pct}%
+                </button>
+              ))}
+            </div>
+          </div>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+            {savingStakeScale
+              ? 'Enregistrement...'
+              : stakeScaleDraft === 0
+                ? '0 % : aucune mise engagée'
+                : stakeScaleDraft < 100
+                  ? `Réduit les mises de ${100 - stakeScaleDraft} %`
+                  : stakeScaleDraft > 100
+                    ? `Augmente les mises de +${stakeScaleDraft - 100} %`
+                    : 'Mises Kelly standards (100 %)'}
           </span>
         </div>
       </div>
@@ -2670,6 +2695,24 @@ export function SimulatorView({
                   : wallet.availableBalance + 0.001 < recTotals.minStake
                     ? 'Solde disponible épuisé'
                     : `Valider tous les paris disponibles (${recTotals.remainingCount} · ${recTotals.remainingStake.toFixed(0)} €)`}
+              </button>
+            )}
+            {recommendedRows.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setRecommendedListExpanded((prev) => !prev)}
+                aria-expanded={recommendedListExpanded}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap cursor-pointer transition-colors"
+              >
+                {recommendedListExpanded ? (
+                  <>
+                    Réduire les autres courses <ChevronUp className="w-3.5 h-3.5" />
+                  </>
+                ) : (
+                  <>
+                    Déployer les autres courses ({recommendedRows.length - 1}) <ChevronDown className="w-3.5 h-3.5" />
+                  </>
+                )}
               </button>
             )}
           </div>
@@ -3199,127 +3242,137 @@ export function SimulatorView({
           </div>
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {recommendedRows.map(({ race, bets: recBets, remainingStake, remainingCount, bettingAllowed, bettingReason, bettingWarning, bettingWarningMessage }) => {
-              const raceLabel = `R${race.reunionNum}C${race.courseNum} ${race.hippodrome}`;
-              const busy = placingRecRaceId === race.raceId || submitting;
-              const insufficient = remainingStake > wallet.availableBalance + 0.001;
-              return (
-                <div
-                  key={race.raceId}
-                  className="px-6 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
-                >
-                  <div className="space-y-2 flex-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRaceFilter('TODAY');
-                          setPinnedRaceId(race.raceId);
-                          setSelectedRaceId(race.raceId);
-                          setSelectedNums([]);
-                          setFeedback(null);
-                        }}
-                        className="font-mono-num font-bold text-slate-900 dark:text-slate-100 hover:text-emerald-700 dark:hover:text-emerald-400 underline decoration-slate-300 underline-offset-2 cursor-pointer"
-                      >
-                        R{race.reunionNum}C{race.courseNum} · {fmtDateShort(race.startTime).slice(0, 5)}{' '}
-                        {fmtTimeShort(race.startTime)} · {race.hippodrome}
-                      </button>
-                      <span className="text-slate-500 dark:text-slate-400">
-                        {race.discipline} · {race.runnersCount} partants · {race.distance} m
-                        {race.isEventRace ? ' · Course Événement Quinté+' : ''}
-                      </span>
-                      {bettingAllowed && bettingWarning && bettingWarningMessage && (
-                        <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 font-semibold">
-                          {bettingWarningMessage}
+            {(recommendedListExpanded ? recommendedRows : recommendedRows.slice(0, 1)).map(
+              (
+                { race, bets: recBets, remainingStake, remainingCount, bettingAllowed, bettingReason, bettingWarning, bettingWarningMessage },
+                rowIdx,
+              ) => {
+                const raceLabel = `R${race.reunionNum}C${race.courseNum} ${race.hippodrome}`;
+                const busy = placingRecRaceId === race.raceId || submitting;
+                const insufficient = remainingStake > wallet.availableBalance + 0.001;
+                return (
+                  <div
+                    key={race.raceId}
+                    className="px-6 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
+                  >
+                    <div className="space-y-2 flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        {rowIdx === 0 && (
+                          <span className="px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300 text-[11px] font-semibold">
+                            Prochaine course
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRaceFilter('TODAY');
+                            setPinnedRaceId(race.raceId);
+                            setSelectedRaceId(race.raceId);
+                            setSelectedNums([]);
+                            setFeedback(null);
+                          }}
+                          className="font-mono-num font-bold text-slate-900 dark:text-slate-100 hover:text-emerald-700 dark:hover:text-emerald-400 underline decoration-slate-300 underline-offset-2 cursor-pointer"
+                        >
+                          R{race.reunionNum}C{race.courseNum} · {fmtDateShort(race.startTime).slice(0, 5)}{' '}
+                          {fmtTimeShort(race.startTime)} · {race.hippodrome}
+                        </button>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          {race.discipline} · {race.runnersCount} partants · {race.distance} m
+                          {race.isEventRace ? ' · Course Événement Quinté+' : ''}
                         </span>
+                        {bettingAllowed && bettingWarning && bettingWarningMessage && (
+                          <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 font-semibold">
+                            {bettingWarningMessage}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-start gap-2">
+                        {recBets.map((rb, idx) => {
+                          const reasonKey = `${race.raceId}:${rb.format}:${rb.selection.join('-')}`;
+                          const isExpanded = expandedReasonKeys.has(reasonKey);
+                          return (
+                            <div
+                              key={`${reasonKey}-${idx}`}
+                              className={`px-2.5 py-1.5 rounded-md border text-xs transition-all ${
+                                isExpanded ? 'w-full space-y-1.5' : 'inline-flex items-center'
+                              } ${
+                                rb.alreadyPlaced
+                                  ? 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                                  : 'bg-emerald-50/70 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/80 text-slate-900 dark:text-slate-100'
+                              }`}
+                            >
+                              <div className={`flex flex-wrap items-center gap-2 ${isExpanded ? 'justify-between w-full' : ''}`}>
+                                <div className="inline-flex flex-wrap items-center gap-2">
+                                  <span className="font-semibold text-emerald-800 dark:text-emerald-300">{rb.label}</span>
+                                  <span className="font-mono-num font-semibold">
+                                    {rb.selection.map((n) => `N°${n}`).join(PMU_RULES[rb.format].ordered ? ' → ' : ' - ')}
+                                  </span>
+                                  <span className="font-mono-num text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold">
+                                    EV +{Math.round(rb.ev * 100)}%
+                                  </span>
+                                  <span className="font-mono-num text-slate-600 dark:text-slate-300 font-medium">
+                                    {rb.stake.toFixed(0)} €
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleReasonKey(reasonKey)}
+                                  aria-expanded={isExpanded}
+                                  aria-label={
+                                    isExpanded
+                                      ? 'Masquer la raison de la recommandation'
+                                      : 'Afficher la raison de la recommandation'
+                                  }
+                                  title={isExpanded ? 'Masquer la raison' : 'Afficher la raison'}
+                                  className="inline-flex items-center justify-center w-5 h-5 rounded border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors cursor-pointer shrink-0"
+                                >
+                                  {isExpanded ? <Minus className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                                </button>
+                              </div>
+                              {isExpanded && (
+                                <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 pt-1 border-t border-emerald-200/70 dark:border-emerald-800/60">
+                                  <span className="font-medium text-slate-700 dark:text-slate-200">Raison :</span> {rb.reason}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="shrink-0">
+                      {remainingCount === 0 ? (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Déjà validés
+                        </span>
+                      ) : !bettingAllowed ? (
+                        <span
+                          title={bettingReason}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg whitespace-nowrap"
+                        >
+                          {race.isFinished ? 'Course terminée · Mises fermées' : 'Départ atteint · Mises fermées'}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy || insufficient}
+                          onClick={() => void handlePlaceRecommendedRace(race.raceId, raceLabel)}
+                          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-600 dark:disabled:text-slate-400 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          {placingRecRaceId === race.raceId
+                            ? 'Validation...'
+                            : insufficient
+                              ? `Solde insuffisant (${remainingStake} €)`
+                              : `Valider recommandés (${remainingStake} €)`}
+                        </button>
                       )}
                     </div>
-
-                    <div className="flex flex-wrap items-start gap-2">
-                      {recBets.map((rb, idx) => {
-                        const reasonKey = `${race.raceId}:${rb.format}:${rb.selection.join('-')}`;
-                        const isExpanded = expandedReasonKeys.has(reasonKey);
-                        return (
-                          <div
-                            key={`${reasonKey}-${idx}`}
-                            className={`px-2.5 py-1.5 rounded-md border text-xs transition-all ${
-                              isExpanded ? 'w-full space-y-1.5' : 'inline-flex items-center'
-                            } ${
-                              rb.alreadyPlaced
-                                ? 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
-                                : 'bg-emerald-50/70 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/80 text-slate-900 dark:text-slate-100'
-                            }`}
-                          >
-                            <div className={`flex flex-wrap items-center gap-2 ${isExpanded ? 'justify-between w-full' : ''}`}>
-                              <div className="inline-flex flex-wrap items-center gap-2">
-                                <span className="font-semibold text-emerald-800 dark:text-emerald-300">{rb.label}</span>
-                                <span className="font-mono-num font-semibold">
-                                  {rb.selection.map((n) => `N°${n}`).join(PMU_RULES[rb.format].ordered ? ' → ' : ' - ')}
-                                </span>
-                                <span className="font-mono-num text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold">
-                                  EV +{Math.round(rb.ev * 100)}%
-                                </span>
-                                <span className="font-mono-num text-slate-600 dark:text-slate-300 font-medium">
-                                  {rb.stake.toFixed(0)} €
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => toggleReasonKey(reasonKey)}
-                                aria-expanded={isExpanded}
-                                aria-label={
-                                  isExpanded
-                                    ? 'Masquer la raison de la recommandation'
-                                    : 'Afficher la raison de la recommandation'
-                                }
-                                title={isExpanded ? 'Masquer la raison' : 'Afficher la raison'}
-                                className="inline-flex items-center justify-center w-5 h-5 rounded border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors cursor-pointer shrink-0"
-                              >
-                                {isExpanded ? <Minus className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
-                              </button>
-                            </div>
-                            {isExpanded && (
-                              <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 pt-1 border-t border-emerald-200/70 dark:border-emerald-800/60">
-                                <span className="font-medium text-slate-700 dark:text-slate-200">Raison :</span> {rb.reason}
-                              </p>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
                   </div>
-
-                  <div className="shrink-0">
-                    {remainingCount === 0 ? (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Déjà validés
-                      </span>
-                    ) : !bettingAllowed ? (
-                      <span
-                        title={bettingReason}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg whitespace-nowrap"
-                      >
-                        {race.isFinished ? 'Course terminée · Mises fermées' : 'Départ atteint · Mises fermées'}
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy || insufficient}
-                        onClick={() => void handlePlaceRecommendedRace(race.raceId, raceLabel)}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-600 dark:disabled:text-slate-400 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        {placingRecRaceId === race.raceId
-                          ? 'Validation...'
-                          : insufficient
-                            ? `Solde insuffisant (${remainingStake} €)`
-                            : `Valider recommandés (${remainingStake} €)`}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+                );
+              },
+            )}
           </div>
         )}
       </div>

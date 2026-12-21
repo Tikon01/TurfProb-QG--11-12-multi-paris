@@ -15,6 +15,7 @@ import type {
   SimulationBet,
   SimulationEquityPoint,
   SimulationWallet,
+  WalkForwardOptimizationResult,
 } from './src/types/turf.ts';
 import { loadHistoricalDataset, type LoadedDataset } from './server/engine/csvLoader.ts';
 import {
@@ -46,6 +47,7 @@ import {
 import { writeJsonAtomic } from './server/fsAtomic.ts';
 import {
   DEFAULT_ENGINE_CONFIG,
+  optimizeWalkForwardConfigAsync,
   runWalkForwardEngine,
   type WalkForwardEngineResult,
 } from './server/engine/walkForward.ts';
@@ -74,6 +76,119 @@ const ENGINE_CONFIG_PATH = path.join(DATA_DIR, 'engine-config.json');
 const WEB_PUSH_PATH = path.join(DATA_DIR, 'web-push.json');
 const TELEGRAM_CONFIG_PATH = path.join(DATA_DIR, 'telegram-config.json');
 const CRON_SECRET_PATH = path.join(DATA_DIR, 'cron-secret.json');
+const PRESTART_SNAPSHOTS_PATH = path.join(DATA_DIR, 'prestart-snapshots.json');
+
+const preStartSnapshots = new Map<string, RaceDetail>();
+let preStartSnapshotsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function normalizePreStartRaceKey(raceKey: string): string {
+  return raceKey.trim().toUpperCase();
+}
+
+function loadPreStartSnapshots(): void {
+  try {
+    if (!fs.existsSync(PRESTART_SNAPSHOTS_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(PRESTART_SNAPSHOTS_PATH, 'utf8')) as {
+      snapshots?: Record<string, RaceDetail>;
+    };
+    const entries = raw?.snapshots && typeof raw.snapshots === 'object' ? Object.entries(raw.snapshots) : [];
+    const cutoffDate = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+    preStartSnapshots.clear();
+    for (const [k, detail] of entries) {
+      if (!detail || typeof detail !== 'object' || !Array.isArray(detail.runners) || !Array.isArray(detail.tickets)) {
+        continue;
+      }
+      if (typeof detail.raceDate === 'string' && detail.raceDate < cutoffDate) continue;
+      preStartSnapshots.set(normalizePreStartRaceKey(k), detail);
+    }
+  } catch (err) {
+    console.error('[TurfProb RV] Failed to load pre-start snapshots:', err);
+  }
+}
+
+function flushPreStartSnapshotsToDisk(): void {
+  if (preStartSnapshotsSaveTimer) {
+    clearTimeout(preStartSnapshotsSaveTimer);
+    preStartSnapshotsSaveTimer = null;
+  }
+  try {
+    const cutoffDate = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+    const out: Record<string, RaceDetail> = {};
+    for (const [key, detail] of preStartSnapshots.entries()) {
+      if (typeof detail.raceDate === 'string' && detail.raceDate < cutoffDate) {
+        preStartSnapshots.delete(key);
+        continue;
+      }
+      out[key] = detail;
+    }
+    writeJsonAtomic(PRESTART_SNAPSHOTS_PATH, { savedAt: new Date().toISOString(), snapshots: out });
+  } catch (err) {
+    console.error('[TurfProb RV] Failed to persist pre-start snapshots:', err);
+  }
+}
+
+function schedulePreStartSnapshotsSave(immediate = false): void {
+  if (immediate) {
+    flushPreStartSnapshotsToDisk();
+    return;
+  }
+  if (preStartSnapshotsSaveTimer) return;
+  preStartSnapshotsSaveTimer = setTimeout(() => {
+    flushPreStartSnapshotsToDisk();
+  }, 2_000);
+}
+
+function capturePreStartSnapshot(detail: RaceDetail | undefined | null, forceSave = false): void {
+  if (!detail || detail.isFinished) return;
+  const parisToday = getParisTodayDate();
+  if (detail.raceDate !== parisToday) return;
+  const key = normalizePreStartRaceKey(detail.raceKey);
+  if (!key) return;
+
+  // Never overwrite an already-captured pre-start snapshot once within 15s of departure or past start time
+  const startMs = Date.parse(detail.startTime);
+  if (Number.isFinite(startMs) && Date.now() > startMs - 15_000 && preStartSnapshots.has(key)) {
+    return;
+  }
+
+  const snapshot: RaceDetail = {
+    ...detail,
+    isFinished: false,
+    frozenAt: new Date().toISOString(),
+    runners: detail.runners.map((r) => ({ ...r })),
+    tickets: detail.tickets.map((t) => ({ ...t, selection: [...t.selection] })),
+  };
+  preStartSnapshots.set(key, snapshot);
+  schedulePreStartSnapshotsSave(forceSave);
+}
+
+function captureAllTodayOpenSnapshots(): void {
+  if (!engineResult) return;
+  const parisToday = getParisTodayDate();
+  for (const race of engineResult.rawRaceById.values()) {
+    if (race.raceDate === parisToday && !race.isFinished) {
+      const detail = engineResult.raceDetailsById.get(race.raceId);
+      if (detail) capturePreStartSnapshot(detail, false);
+    }
+  }
+}
+
+function restoreFrozenPreStartSnapshotsToEngine(): void {
+  if (!engineResult) return;
+  const parisToday = getParisTodayDate();
+  for (const race of engineResult.rawRaceById.values()) {
+    const key = normalizePreStartRaceKey(race.raceKey);
+    if (race.isFinished) {
+      const frozen = preStartSnapshots.get(key);
+      if (frozen) {
+        engineResult.applyFrozenPreStartDetail(race.raceId, frozen);
+      }
+    } else if (race.raceDate === parisToday) {
+      const detail = engineResult.raceDetailsById.get(race.raceId);
+      if (detail) capturePreStartSnapshot(detail, false);
+    }
+  }
+}
 
 let cachedRuntimeCronSecret: string | null = null;
 let lastExternalCronAt: string | null = null;
@@ -413,6 +528,7 @@ function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
     (cfg.notifyNtfyTopic ?? '') !== (DEFAULT_ENGINE_CONFIG.notifyNtfyTopic ?? '') ||
     (cfg.prioritizeHighHitFormats ?? true) !== (DEFAULT_ENGINE_CONFIG.prioritizeHighHitFormats ?? true) ||
     (cfg.antiLateDriftFilter ?? false) !== (DEFAULT_ENGINE_CONFIG.antiLateDriftFilter ?? false) ||
+    Math.round(cfg.targetRacesPerDay ?? 0) !== Math.round(DEFAULT_ENGINE_CONFIG.targetRacesPerDay ?? 0) ||
     cfg.enabledFormats.length !== DEFAULT_ENGINE_CONFIG.enabledFormats.length ||
     cfg.enabledFormats.some((f) => !DEFAULT_ENGINE_CONFIG.enabledFormats.includes(f))
   );
@@ -852,6 +968,7 @@ function settlePendingBetsFromEngine(): number {
     const detail = findRaceDetailByIdOrKey(bet.raceId, bet.raceKey);
     if (!detail) return bet;
 
+    const rawRace = engineResult?.rawRaceById.get(detail.raceId);
     const orderedFormat = PMU_RULES[bet.betFormat]?.ordered ?? false;
     const matched = detail.tickets.find(
       (t) =>
@@ -861,31 +978,67 @@ function settlePendingBetsFromEngine(): number {
           ? t.selection.every((n, i) => n === bet.selection[i])
           : t.selection.every((n) => bet.selection.includes(n))),
     );
-    const estimated = matched
-      ? null
-      : estimateSelectionMetrics(detail.runners, bet.betFormat, bet.selection);
 
-    const rawProb = matched?.modelProb ?? estimated?.modelProb ?? bet.modelProb;
-    const rawOdds = matched?.estOdds ?? estimated?.estOdds ?? bet.oddsAtBet;
-    const nextModelProb = Number(
-      Math.max(0, Math.min(1, Number.isFinite(rawProb) ? rawProb : bet.modelProb)).toFixed(4),
-    );
-    const nextOddsAtBet = Number(
-      Math.max(1, Math.min(1000, Number.isFinite(rawOdds) ? rawOdds : bet.oddsAtBet)).toFixed(2),
-    );
-    const kellyEval = computeFractionalKellyStake(
-      nextModelProb,
-      nextOddsAtBet,
-      bet.betFormat,
-      currentConfig,
-    );
-    const rawEv = matched?.ev ?? estimated?.ev ?? kellyEval.ev;
-    const nextEvExpected = Number(
-      Math.max(-1, Math.min(100, Number.isFinite(rawEv) ? rawEv : bet.evExpected)).toFixed(4),
-    );
-    const nextKellyRecommended = Number(
-      Math.max(0, Math.min(100000, Number.isFinite(kellyEval.stake) ? kellyEval.stake : bet.kellyRecommended)).toFixed(2),
-    );
+    // Preserve the exact placement snapshot (oddsAtBet, modelProb, evExpected, kellyRecommended)
+    // for auto-placed T-Xs bets so late pre-start odds drift or missing live-pool fallback never overwrites
+    // a legitimately positive-EV auto bet with a negative post-movement theoretical EV.
+    let nextModelProb = bet.modelProb;
+    let nextOddsAtBet = bet.oddsAtBet;
+    let nextEvExpected = bet.evExpected;
+    let nextKellyRecommended = bet.kellyRecommended;
+
+    if (!bet.autoPlaced) {
+      const estimated = matched
+        ? null
+        : estimateSelectionMetrics(detail.runners, bet.betFormat, bet.selection);
+
+      let blendedOdds = matched?.estOdds ?? estimated?.estOdds ?? bet.oddsAtBet;
+      // Blend real PMU live pool combination odds when available so manual pending bets match PMU reality
+      if (!matched && rawRace?.livePoolCombis) {
+        const sortedKey = [...bet.selection].sort((a, b) => a - b).join('-');
+        const lpc = rawRace.livePoolCombis;
+        let poolOdds: number | undefined;
+        let poolWeight = 0;
+        if (bet.betFormat === 'COUPLE_PLACE' && bet.selection.length === 2) {
+          poolOdds = lpc.couplePlace?.[sortedKey];
+          poolWeight = Math.min(0.75, (lpc.couplePlaceTotalEur ?? 0) / 3000);
+        } else if (bet.betFormat === 'COUPLE_GAGNANT' && bet.selection.length === 2) {
+          poolOdds = lpc.coupleGagnant?.[sortedKey];
+          poolWeight = Math.min(0.75, (lpc.coupleGagnantTotalEur ?? 0) / 3000);
+        } else if (bet.betFormat === 'DEUX_SUR_QUATRE' && bet.selection.length === 2) {
+          poolOdds = lpc.deuxSurQuatre?.[sortedKey];
+          poolWeight = Math.min(0.75, (lpc.deuxSurQuatreTotalEur ?? 0) / 3000);
+        } else if (bet.betFormat === 'TRIO' && bet.selection.length === 3) {
+          poolOdds = lpc.trio?.[sortedKey];
+          poolWeight = Math.min(0.75, (lpc.trioTotalEur ?? 0) / 3000);
+        }
+        if (poolOdds && poolOdds > 1.05 && poolWeight > 0.15) {
+          blendedOdds = Number((poolWeight * poolOdds + (1 - poolWeight) * blendedOdds).toFixed(2));
+        }
+      }
+
+      const rawProb = matched?.modelProb ?? estimated?.modelProb ?? bet.modelProb;
+      nextModelProb = Number(
+        Math.max(0, Math.min(1, Number.isFinite(rawProb) ? rawProb : bet.modelProb)).toFixed(4),
+      );
+      nextOddsAtBet = Number(
+        Math.max(1, Math.min(1000, Number.isFinite(blendedOdds) ? blendedOdds : bet.oddsAtBet)).toFixed(2),
+      );
+      const kellyEval = computeFractionalKellyStake(
+        nextModelProb,
+        nextOddsAtBet,
+        bet.betFormat,
+        currentConfig,
+      );
+      const rawEv = matched?.ev ?? (nextModelProb * nextOddsAtBet - 1);
+      nextEvExpected = Number(
+        Math.max(-1, Math.min(100, Number.isFinite(rawEv) ? rawEv : bet.evExpected)).toFixed(4),
+      );
+      nextKellyRecommended = Number(
+        Math.max(0, Math.min(100000, Number.isFinite(kellyEval.stake) ? kellyEval.stake : bet.kellyRecommended)).toFixed(2),
+      );
+    }
+
     const nextIsRecommended = bet.autoPlaced ? true : Boolean(matched);
     const nextRaceStartTime = detail.startTime || bet.raceStartTime;
     const nextFrozenAt = detail.frozenAt || bet.frozenAt;
@@ -927,6 +1080,28 @@ function settlePendingBetsFromEngine(): number {
       const diag = buildSimulationBetDiagnostic(nextBet, simulationBets);
       nextBet.outcomeReason = diag.outcomeReason;
       nextBet.outcomeLesson = diag.outcomeLesson;
+      // Silent internal Closing Line Value (CLV) tracking for model diagnostics (not shown in UI)
+      if (bet.selection.length === 1 && rawRace) {
+        const closingRunner = rawRace.runners.find((ru) => ru.numPmu === bet.selection[0]);
+        if (closingRunner) {
+          let closingOdds: number | undefined;
+          if (bet.betFormat === 'SIMPLE_GAGNANT') {
+            closingOdds =
+              currentConfig.includeOfflinePmu === true
+                ? Math.max(closingRunner.currentOdds, closingRunner.internetOdds ?? 0)
+                : closingRunner.internetOdds && closingRunner.internetOdds > 1.01
+                  ? closingRunner.internetOdds
+                  : closingRunner.currentOdds;
+          } else if (bet.betFormat === 'SIMPLE_PLACE') {
+            closingOdds =
+              rawRace.realPayouts?.simplePlace?.[closingRunner.numPmu] ??
+              closingRunner.livePlaceOdds;
+          }
+          if (closingOdds && closingOdds > 1.01 && nextBet.oddsAtBet > 1.01) {
+            nextBet.clvPct = Number((((nextBet.oddsAtBet / closingOdds) - 1) * 100).toFixed(2));
+          }
+        }
+      }
     }
     return nextBet;
   });
@@ -949,7 +1124,7 @@ async function syncPmuAndRecalibrate(
     return null;
   }
 
-  activeSyncPromise = (async () => {
+  const promise = (async () => {
     try {
       const syncStats = await syncPmuWithDataset(dataset!, {
         resetTodayOdds: options.resetTodayOdds,
@@ -970,6 +1145,7 @@ async function syncPmuAndRecalibrate(
           : `Synchronisation PMU (${syncStats.addedRaces} ajoutées, ${syncStats.updatedRaces} mises à jour, ${syncStats.newPastFinishes + syncStats.newlyFinishedToday} arrivée(s) définitive(s))`;
         const prevLogs = engineResult.summary.calibrationLogs;
         engineResult = runWalkForwardEngine(dataset, currentConfig, prevLogs, note, simulationBets);
+        restoreFrozenPreStartSnapshotsToEngine();
         lastCalibratedParisDate = parisToday;
         pendingTrackRecordRecalibration = false;
         const settledCount = settlePendingBetsFromEngine();
@@ -980,7 +1156,8 @@ async function syncPmuAndRecalibrate(
         if (syncStats.updatedTodayOddsRaces > 0 && dataset && engineResult) {
           for (const race of dataset.races) {
             if (race.raceDate === parisToday && !race.isFinished) {
-              engineResult.rescoreTodayRace(race, currentConfig);
+              const updatedDetail = engineResult.rescoreTodayRace(race, currentConfig);
+              capturePreStartSnapshot(updatedDetail, false);
             }
           }
         }
@@ -990,12 +1167,17 @@ async function syncPmuAndRecalibrate(
     } catch (err) {
       console.error('[TurfProb RV] PMU sync warning:', err instanceof Error ? err.message : err);
       return null;
-    } finally {
-      activeSyncPromise = null;
     }
   })();
 
-  return activeSyncPromise;
+  activeSyncPromise = promise;
+  void promise.finally(() => {
+    if (activeSyncPromise === promise) {
+      activeSyncPromise = null;
+    }
+  });
+
+  return promise;
 }
 
 async function refreshSingleRaceLiveIfNeeded(raceId: number): Promise<void> {
@@ -1016,7 +1198,8 @@ async function refreshSingleRaceLiveIfNeeded(raceId: number): Promise<void> {
     if (status.changed && engineResult) {
       recomputeDatasetMeta(dataset);
       engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
-      engineResult.rescoreTodayRace(raw, currentConfig);
+      const updatedDetail = engineResult.rescoreTodayRace(raw, currentConfig);
+      if (!raw.isFinished) capturePreStartSnapshot(updatedDetail, false);
       settlePendingBetsFromEngine();
       if (status.newlyFinished) {
         pendingTrackRecordRecalibration = true;
@@ -1030,7 +1213,7 @@ async function refreshSingleRaceLiveIfNeeded(raceId: number): Promise<void> {
 
 async function refreshTodayOpenOddsBackground(): Promise<void> {
   if (!dataset || !engineResult || activeSyncPromise || activeLiveOddsPromise) return;
-  activeLiveOddsPromise = (async () => {
+  const promise = (async () => {
     try {
       const res = await syncLiveOddsForTodayOpenRaces(dataset!);
       lastSyncedAt = res.syncedAt;
@@ -1040,7 +1223,8 @@ async function refreshTodayOpenOddsBackground(): Promise<void> {
         const now = Date.now();
         for (const race of res.changedRaces) {
           lastRaceLiveFetchMs.set(race.raceId, now);
-          engineResult.rescoreTodayRace(race, currentConfig);
+          const updatedDetail = engineResult.rescoreTodayRace(race, currentConfig);
+          if (!race.isFinished) capturePreStartSnapshot(updatedDetail, false);
         }
         settlePendingBetsFromEngine();
         if (res.newlyFinished > 0) {
@@ -1050,11 +1234,15 @@ async function refreshTodayOpenOddsBackground(): Promise<void> {
       }
     } catch {
       // ignore transient network errors
-    } finally {
-      activeLiveOddsPromise = null;
     }
   })();
-  return activeLiveOddsPromise;
+  activeLiveOddsPromise = promise;
+  void promise.finally(() => {
+    if (activeLiveOddsPromise === promise) {
+      activeLiveOddsPromise = null;
+    }
+  });
+  return promise;
 }
 
 function getEffectiveLeadSeconds(): number {
@@ -1343,7 +1531,7 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
 
   const notifyEnabled = hasAnyNotificationChannelActive();
 
-  activePreStartCyclePromise = (async () => {
+  const promise = (async () => {
     isAutoBetTickRunning = true;
     isNotifyTickRunning = notifyEnabled;
     try {
@@ -1353,6 +1541,9 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
 
       const leadSec = getEffectiveLeadSeconds();
       const leadMs = leadSec * 1000;
+      // Strict pre-start cutoff tied to "Dernier pari avant départ":
+      // targets T-leadSec and closes at T-minCutoff (at least 25s before start), NEVER at or after departure.
+      const minCutoffMs = Math.max(25_000, leadMs - 35_000);
 
       const findCandidates = (refMs: number) =>
         engineResult!.raceSummaries
@@ -1362,8 +1553,8 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
             const startMs = Date.parse(r.startTime);
             if (!Number.isFinite(startMs)) return false;
             const diffMs = startMs - refMs;
-            // Pre-filter up to 3 min after scheduled start (delayed PMU starts) and leadMs + 45s ahead
-            return diffMs >= -180_000 && diffMs <= leadMs + 45_000;
+            // Strictly before departure: never include races already past the pre-start cutoff
+            return diffMs >= minCutoffMs && diffMs <= leadMs + 45_000;
           })
           .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
 
@@ -1394,18 +1585,27 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
         const summaryRaceKey = summary.raceKey.trim().toUpperCase();
         if (autoTriggeredRaceKeys.has(summaryRaceKey)) continue;
 
+        const preFetchDiffMs = Date.parse(summary.startTime) - Date.now();
+        const prevLiveFetchMs = lastRaceLiveFetchMs.get(raw.raceId) || 0;
+        const shouldFetchLive =
+          preFetchDiffMs <= leadMs + 15_000
+            ? Date.now() - prevLiveFetchMs >= 3_500
+            : Date.now() - prevLiveFetchMs >= 15_000;
+
         let bettingOpenOnPmu: boolean | null = null;
-        try {
-          const status = await syncLiveOddsForRace(raw, true);
-          lastSyncedAt = new Date().toISOString();
-          lastRaceLiveFetchMs.set(raw.raceId, Date.now());
-          bettingOpenOnPmu = status.bettingOpenOnPmu ?? null;
-          if (status.changed && engineResult) {
-            recomputeDatasetMeta(dataset);
-            engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
+        if (shouldFetchLive) {
+          try {
+            const status = await syncLiveOddsForRace(raw, true);
+            lastSyncedAt = new Date().toISOString();
+            lastRaceLiveFetchMs.set(raw.raceId, Date.now());
+            bettingOpenOnPmu = status.bettingOpenOnPmu ?? null;
+            if (status.changed && engineResult) {
+              recomputeDatasetMeta(dataset);
+              engineResult.summary.datasetStats.totalRunners = dataset.totalRunners;
+            }
+          } catch {
+            // fallback to latest cached runner odds
           }
-        } catch {
-          // fallback to latest cached runner odds
         }
 
         let freshDetail = engineResult.rescoreTodayRace(raw, currentConfig);
@@ -1459,23 +1659,19 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
           continue;
         }
 
-        const inNormalWindow =
-          freshDiffMs > 0 &&
+        const inStrictPreStartWindow =
+          freshDiffMs >= minCutoffMs &&
           freshDiffMs <= leadMs &&
+          !freshDetail.isFinished &&
           bettingOpenOnPmu !== false &&
           getRaceBettingStatus(freshDetail, freshNowMs).allowed;
 
-        // Delayed PMU start / 1-min-cron jitter rescue: if PMU still reports betting open ('A_PARTIR')
-        // up to 3 min past scheduled start, or up to 25s past if PMU status endpoint was transiently unavailable
-        const inDelayedStartRescue =
-          freshDiffMs <= 0 &&
-          freshDiffMs >= -180_000 &&
-          !freshDetail.isFinished &&
-          (bettingOpenOnPmu === true || (bettingOpenOnPmu === null && freshDiffMs >= -25_000));
-
-        if (!inNormalWindow && !inDelayedStartRescue) {
+        if (!inStrictPreStartWindow) {
           continue;
         }
+
+        // Persist the exact T-leadSec pre-start snapshot to disk so finished races NEVER show post-departure odds/tickets
+        capturePreStartSnapshot(freshDetail, true);
 
         const normalizedRaceKey = freshDetail.raceKey.trim().toUpperCase();
         if (
@@ -1487,11 +1683,11 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
           continue;
         }
 
-        const remainingSec = freshDiffMs > 0 ? Math.max(1, Math.round(freshDiffMs / 1000)) : 0;
+        const remainingSec = Math.max(1, Math.round(freshDiffMs / 1000));
         const placed = placeRecommendedTicketsForRaceInternal(freshDetail, {
           autoPlaced: true,
           allowPartialBudget: true,
-          allowDelayedPmuStart: inDelayedStartRescue || freshDiffMs <= 5_000,
+          allowDelayedPmuStart: false,
         });
 
         if (placed.placedCount === 0) {
@@ -1595,11 +1791,17 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
     } finally {
       isAutoBetTickRunning = false;
       isNotifyTickRunning = false;
-      activePreStartCyclePromise = null;
     }
   })();
 
-  return activePreStartCyclePromise;
+  activePreStartCyclePromise = promise;
+  void promise.finally(() => {
+    if (activePreStartCyclePromise === promise) {
+      activePreStartCyclePromise = null;
+    }
+  });
+
+  return promise;
 }
 
 async function runAutoValidatePreStartTick(options: { waitInsideCron?: boolean } = {}): Promise<void> {
@@ -1658,6 +1860,7 @@ function bootEngine(): void {
       `[TurfProb RV] Loaded ${dataset.races.length} races / ${dataset.totalRunners} runners in ${dataset.loadTimeMs}ms (cache merged: ${cachedMerged})`,
     );
     simulationBets = loadPersistedBets();
+    loadPreStartSnapshots();
     engineResult = runWalkForwardEngine(
       dataset,
       currentConfig,
@@ -1665,6 +1868,7 @@ function bootEngine(): void {
       'Initialisation Walk-Forward V2 (L2 + Platt + Isotonique recalibrés chaque jour)',
       simulationBets,
     );
+    restoreFrozenPreStartSnapshotsToEngine();
     lastCalibratedParisDate = getParisTodayDate();
     console.log(
       `[TurfProb RV] Walk-Forward engine ready in ${engineResult.summary.datasetStats.computeTimeMs}ms · ROI=${engineResult.summary.headline.v2CalRoiPct}% · BrierWin=${engineResult.summary.headline.v2CalBrierWin}`,
@@ -1728,16 +1932,16 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
       : currentConfig.champReduitMaxAssoc ?? 3;
 
   return {
-    l2Lambda: clamp(raw.l2Lambda, 0.0001, 0.08, currentConfig.l2Lambda),
-    learningRate: clamp(raw.learningRate, 0.002, 0.08, currentConfig.learningRate),
+    l2Lambda: clamp(raw.l2Lambda, 0.0005, 0.05, currentConfig.l2Lambda),
+    learningRate: clamp(raw.learningRate, 0.004, 0.05, currentConfig.learningRate),
     calibrationMode: validMode,
-    kellyFraction: clamp(raw.kellyFraction, 0.05, 0.75, currentConfig.kellyFraction),
-    minEvWin: clamp(raw.minEvWin, 0.01, 0.4, currentConfig.minEvWin),
-    minEvPlace: clamp(raw.minEvPlace, 0.01, 0.35, currentConfig.minEvPlace),
-    minEvExotic: clamp(raw.minEvExotic, 0.02, 0.5, currentConfig.minEvExotic),
-    maxStakePct: clamp(raw.maxStakePct, 0.005, 0.08, currentConfig.maxStakePct),
-    bankroll: clamp(raw.bankroll, 50, 100000, currentConfig.bankroll),
-    stakeScalePct: Math.round(clamp(raw.stakeScalePct, 0, 100, currentConfig.stakeScalePct ?? 100)),
+    kellyFraction: clamp(raw.kellyFraction, 0.05, 0.6, currentConfig.kellyFraction),
+    minEvWin: clamp(raw.minEvWin, 0.01, 0.35, currentConfig.minEvWin),
+    minEvPlace: clamp(raw.minEvPlace, 0.01, 0.3, currentConfig.minEvPlace),
+    minEvExotic: clamp(raw.minEvExotic, 0.02, 0.45, currentConfig.minEvExotic),
+    maxStakePct: clamp(raw.maxStakePct, 0.005, 0.06, currentConfig.maxStakePct),
+    bankroll: clamp(raw.bankroll, 50, 50000, currentConfig.bankroll),
+    stakeScalePct: Math.round(clamp(raw.stakeScalePct, 0, 300, currentConfig.stakeScalePct ?? 100)),
     enabledFormats: validFormats.length > 0 ? validFormats : ['SIMPLE_GAGNANT', 'SIMPLE_PLACE'],
     recommendationOpenness: Math.round(clamp(raw.recommendationOpenness, 0, 100, currentConfig.recommendationOpenness ?? 50)),
     minBetWinProb: Number(clamp(raw.minBetWinProb, 0, 0.75, currentConfig.minBetWinProb ?? 0).toFixed(2)),
@@ -1764,7 +1968,7 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
       clamp(raw.maxDailyAutoStakeEur, 0, 10000, currentConfig.maxDailyAutoStakeEur ?? 0),
     ),
     autoLossLimitPct: Number(
-      clamp(raw.autoLossLimitPct, 0, 0.8, currentConfig.autoLossLimitPct ?? 0).toFixed(2),
+      clamp(raw.autoLossLimitPct, 0, 0.6, currentConfig.autoLossLimitPct ?? 0).toFixed(2),
     ),
     notifyNtfyEnabled:
       typeof raw.notifyNtfyEnabled === 'boolean'
@@ -1782,6 +1986,17 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
       typeof raw.antiLateDriftFilter === 'boolean'
         ? raw.antiLateDriftFilter
         : currentConfig.antiLateDriftFilter ?? false,
+    targetRacesPerDay: Math.round(
+      clamp(raw.targetRacesPerDay, 0, 30, currentConfig.targetRacesPerDay ?? 0),
+    ),
+    excludeForeignRaces:
+      typeof raw.excludeForeignRaces === 'boolean'
+        ? raw.excludeForeignRaces
+        : currentConfig.excludeForeignRaces ?? false,
+    includeOfflinePmu:
+      typeof raw.includeOfflinePmu === 'boolean'
+        ? raw.includeOfflinePmu
+        : currentConfig.includeOfflinePmu ?? false,
   };
 }
 
@@ -1790,8 +2005,9 @@ function scaleRecommendedTicketToSimBankroll(
   format: BetFormat,
   selectionLength: number,
   configBankroll: number,
+  simBankroll: number = STARTING_SIM_BANKROLL,
 ): number {
-  return scaleStakeToSimBankroll(recommendedStake, format, selectionLength, configBankroll);
+  return scaleStakeToSimBankroll(recommendedStake, format, selectionLength, configBankroll, simBankroll);
 }
 
 function getTodayAutoSimStake(): number {
@@ -2049,6 +2265,7 @@ function placeRecommendedTicketsForRaceInternal(
   const runnerNumbers = detail.runners.map((r) => r.numPmu);
   const seenTicketKeys = new Set<string>();
 
+  const { wallet: liveWallet } = computeSimulationWalletAndCurve();
   const pendingTickets = detail.tickets
     .map((t) => ({
       ticket: t,
@@ -2057,10 +2274,12 @@ function placeRecommendedTicketsForRaceInternal(
         t.format,
         t.selection.length,
         currentConfig.bankroll,
+        liveWallet.currentBankroll,
       ),
     }))
     .filter(({ ticket: t, scaledStake }) => {
       if (scaledStake <= 0) return false;
+      if (!Number.isFinite(t.ev) || t.ev <= 0) return false;
       const key = normalizeBetSelectionKey(t.format, t.selection);
       if (seenTicketKeys.has(key)) return false;
       if (options.autoPlaced && deletedAutoBetKeys.has(makeNotifiedBetKey(detail.raceKey, t.format, t.selection))) {
@@ -2463,8 +2682,13 @@ async function startServer() {
     if (discipline !== 'ALL' && ['ATTELE', 'MONTE', 'PLAT', 'OBSTACLE'].includes(discipline)) {
       filtered = filtered.filter((r) => r.discipline === (discipline as Discipline));
     }
+    const getRecordedBetsForRace = (raceRef: { raceId: number; raceKey: string; raceDate: string }) =>
+      simulationBets.filter((b) => isSameRaceIdentity(b, raceRef));
+
     if (onlyWithTickets) {
-      filtered = filtered.filter((r) => r.recommendedTicketsCount > 0);
+      filtered = filtered.filter(
+        (r) => r.recommendedTicketsCount > 0 || getRecordedBetsForRace(r).length > 0,
+      );
     }
     if (onlySteamers) {
       filtered = filtered.filter((r) => r.hasLateSteamer);
@@ -2489,10 +2713,18 @@ async function startServer() {
 
     const total = filtered.length;
     const start = (page - 1) * limit;
-    const items = filtered.slice(start, start + limit).map((r) => ({
-      ...r,
-      hasDetailCached: true,
-    }));
+    const items = filtered.slice(start, start + limit).map((r) => {
+      const recBets = getRecordedBetsForRace(r);
+      const recStake = recBets.reduce((s, b) => s + b.stake, 0);
+      const recProfit = recBets.reduce((s, b) => s + (b.status === 'PENDING' ? 0 : b.netProfit), 0);
+      return {
+        ...r,
+        recordedBetsCount: recBets.length,
+        totalStake: r.recommendedTicketsCount > 0 ? r.totalStake : Number(recStake.toFixed(2)),
+        netProfit: r.recommendedTicketsCount > 0 ? r.netProfit : Number(recProfit.toFixed(2)),
+        hasDetailCached: true,
+      };
+    });
 
     res.json({
       total,
@@ -2516,14 +2748,36 @@ async function startServer() {
       await refreshSingleRaceLiveIfNeeded(raceId);
     }
 
+    const attachRecorded = (detail: RaceDetail): RaceDetail => {
+      const recordedBets = simulationBets.filter((b) => isSameRaceIdentity(b, detail));
+      if (detail.tickets.length === 0 && recordedBets.length > 0) {
+        const recStake = recordedBets.reduce((s, b) => s + b.stake, 0);
+        const recReturn = recordedBets.reduce((s, b) => s + (b.status === 'PENDING' ? 0 : b.payoutReturn), 0);
+        const recProfit = recordedBets.reduce((s, b) => s + (b.status === 'PENDING' ? 0 : b.netProfit), 0);
+        return {
+          ...detail,
+          recordedBetsCount: recordedBets.length,
+          recordedBets,
+          totalStake: Number(recStake.toFixed(2)),
+          totalReturn: Number(recReturn.toFixed(2)),
+          netProfit: Number(recProfit.toFixed(2)),
+        };
+      }
+      return {
+        ...detail,
+        recordedBetsCount: recordedBets.length,
+        recordedBets,
+      };
+    };
+
     const cached = engineResult.raceDetailsById.get(raceId);
     if (cached) {
-      return res.json(cached);
+      return res.json(attachRecorded(cached));
     }
     const raw = engineResult.rawRaceById.get(raceId);
     if (raw) {
       const detail = engineResult.scoreOnDemand(raw);
-      return res.json(detail);
+      return res.json(attachRecorded(detail));
     }
     return res.status(404).json({ error: 'Course introuvable dans l’historique.' });
   });
@@ -2650,6 +2904,7 @@ async function startServer() {
     savePersistedEngineConfig(currentConfig, true);
     if (engineResult) {
       engineResult.rescoreTodayWithConfig(currentConfig, getActiveTodayDate());
+      captureAllTodayOpenSnapshots();
       settlePendingBetsFromEngine();
     }
     if (!isBooting && currentConfig.autoValidatePreStart !== false) {
@@ -2695,11 +2950,173 @@ async function startServer() {
     }
     savePersistedEngineConfig(currentConfig, true);
     engineResult = runWalkForwardEngine(dataset, currentConfig, prevLogs, note, simulationBets);
+    restoreFrozenPreStartSnapshotsToEngine();
     settlePendingBetsFromEngine();
     if (!isBooting && (hasAnyNotificationChannelActive() || currentConfig.autoValidatePreStart !== false)) {
       setImmediate(() => void runPreStartCycle());
     }
     res.json(buildSummaryResponse());
+  });
+
+  let isAutoOptimizing = false;
+  app.post('/api/engine/auto-optimize', async (req, res) => {
+    if (!dataset || !engineResult) return res.status(503).json({ error: 'Moteur non initialisé' });
+    if (isAutoOptimizing) {
+      return res.status(409).json({ error: 'Une auto-optimisation est déjà en cours. Veuillez patienter quelques secondes.' });
+    }
+    isAutoOptimizing = true;
+    try {
+    const baseCfg = req.body?.config ? sanitizeConfig(req.body.config) : currentConfig;
+    const prevLogs: CalibrationLogEntry[] = engineResult.summary.calibrationLogs;
+
+    const opt = await optimizeWalkForwardConfigAsync(baseCfg, engineResult.evaluatedDays);
+    const nextConfig: EngineConfig = {
+      ...baseCfg,
+      calibrationMode: opt.bestConfig.calibrationMode,
+      l2Lambda: opt.bestConfig.l2Lambda,
+      learningRate: opt.bestConfig.learningRate,
+      recommendationOpenness: opt.bestConfig.recommendationOpenness,
+      minBetWinProb: opt.bestConfig.minBetWinProb,
+      minEvWin: opt.bestConfig.minEvWin,
+      minEvPlace: opt.bestConfig.minEvPlace,
+      minEvExotic: opt.bestConfig.minEvExotic,
+      kellyFraction: opt.bestConfig.kellyFraction,
+      maxStakePct: opt.bestConfig.maxStakePct,
+      prioritizeHighHitFormats: opt.bestConfig.prioritizeHighHitFormats,
+      antiLateDriftFilter: opt.bestConfig.antiLateDriftFilter,
+      targetRacesPerDay: Math.round(opt.bestConfig.targetRacesPerDay ?? baseCfg.targetRacesPerDay ?? 0),
+      excludeForeignRaces: baseCfg.excludeForeignRaces === true,
+      includeOfflinePmu: baseCfg.includeOfflinePmu === true,
+      enabledFormats: [...opt.bestConfig.enabledFormats],
+    };
+
+    const changedParams: Array<{ label: string; before: string; after: string }> = [];
+    const pushDiff = (label: string, bVal: string, aVal: string) => {
+      if (bVal !== aVal) changedParams.push({ label, before: bVal, after: aVal });
+    };
+    const calLbl = (m: EngineConfig['calibrationMode']) =>
+      m === 'NONE' ? 'Brut' : m === 'PLATT' ? 'Platt' : 'Platt + Isotonique';
+    pushDiff('Calibration', calLbl(baseCfg.calibrationMode), calLbl(nextConfig.calibrationMode));
+    pushDiff('L2 (λ)', baseCfg.l2Lambda.toFixed(4), nextConfig.l2Lambda.toFixed(4));
+    pushDiff('Apprentissage (η)', baseCfg.learningRate.toFixed(3), nextConfig.learningRate.toFixed(3));
+    pushDiff(
+      'Ouverture',
+      `${Math.round(baseCfg.recommendationOpenness ?? 50)} %`,
+      `${Math.round(nextConfig.recommendationOpenness ?? 50)} %`,
+    );
+    pushDiff(
+      'Proba min',
+      `${Math.round((baseCfg.minBetWinProb ?? 0) * 100)} %`,
+      `${Math.round((nextConfig.minBetWinProb ?? 0) * 100)} %`,
+    );
+    pushDiff(
+      'Kelly (α)',
+      `${Math.round(baseCfg.kellyFraction * 100)} %`,
+      `${Math.round(nextConfig.kellyFraction * 100)} %`,
+    );
+    pushDiff(
+      'EV min Gagnant',
+      `${Math.round(baseCfg.minEvWin * 100)} %`,
+      `${Math.round(nextConfig.minEvWin * 100)} %`,
+    );
+    pushDiff(
+      'EV min Placé',
+      `${Math.round(baseCfg.minEvPlace * 100)} %`,
+      `${Math.round(nextConfig.minEvPlace * 100)} %`,
+    );
+    pushDiff(
+      'EV min Exotique',
+      `${Math.round(baseCfg.minEvExotic * 100)} %`,
+      `${Math.round(nextConfig.minEvExotic * 100)} %`,
+    );
+    pushDiff(
+      'Mise max / ticket',
+      `${(baseCfg.maxStakePct * 100).toFixed(1)} %`,
+      `${(nextConfig.maxStakePct * 100).toFixed(1)} %`,
+    );
+    pushDiff(
+      'Priorité haut taux',
+      baseCfg.prioritizeHighHitFormats !== false ? 'Activé' : 'Désactivé',
+      nextConfig.prioritizeHighHitFormats !== false ? 'Activé' : 'Désactivé',
+    );
+    pushDiff(
+      'Anti-dérive tardive',
+      baseCfg.antiLateDriftFilter === true ? 'Activé' : 'Désactivé',
+      nextConfig.antiLateDriftFilter === true ? 'Activé' : 'Désactivé',
+    );
+    if ([...baseCfg.enabledFormats].sort().join(',') !== [...nextConfig.enabledFormats].sort().join(',')) {
+      pushDiff('Formats PMU', `${baseCfg.enabledFormats.length} actifs`, `${nextConfig.enabledFormats.length} actifs`);
+    }
+
+    const targetLabel =
+      (nextConfig.targetRacesPerDay ?? 0) > 0
+        ? ` · Cible ${nextConfig.targetRacesPerDay} courses/j`
+        : '';
+    const note = `Auto-optimisation ROI / Succès / Cadence${targetLabel} · ROI ${opt.after.roiPct >= 0 ? '+' : ''}${opt.after.roiPct.toFixed(1)}% · Réussite ${opt.after.hitRatePct.toFixed(1)}% · ~${opt.after.racesPerDay.toFixed(1)} courses/j · Sharpe ${opt.after.sharpeRatio.toFixed(2)}`;
+    currentConfig = nextConfig;
+    savePersistedEngineConfig(currentConfig, true);
+    engineResult = runWalkForwardEngine(dataset, currentConfig, prevLogs, note, simulationBets);
+    restoreFrozenPreStartSnapshotsToEngine();
+    engineResult.rescoreTodayWithConfig(currentConfig, getActiveTodayDate());
+    captureAllTodayOpenSnapshots();
+    settlePendingBetsFromEngine();
+    if (!isBooting && (hasAnyNotificationChannelActive() || currentConfig.autoValidatePreStart !== false)) {
+      setImmediate(() => void runPreStartCycle());
+    }
+
+    const optimization: WalkForwardOptimizationResult = {
+      testedCombinations: opt.testedCombinations,
+      computeTimeMs: opt.computeTimeMs,
+      improved: opt.improved,
+      before: {
+        roiPct: opt.before.roiPct,
+        hitRatePct: opt.before.hitRatePct,
+        betsCount: opt.before.betsCount,
+        netProfit: opt.before.netProfit,
+        sharpeRatio: opt.before.sharpeRatio,
+        maxDrawdownPct: opt.before.maxDrawdownPct,
+        compositeScore: opt.before.compositeScore,
+        racesPerDay: opt.before.racesPerDay,
+        betsPerDay: opt.before.betsPerDay,
+      },
+      after: {
+        roiPct: opt.after.roiPct,
+        hitRatePct: opt.after.hitRatePct,
+        betsCount: opt.after.betsCount,
+        netProfit: opt.after.netProfit,
+        sharpeRatio: opt.after.sharpeRatio,
+        maxDrawdownPct: opt.after.maxDrawdownPct,
+        compositeScore: opt.after.compositeScore,
+        racesPerDay: opt.after.racesPerDay,
+        betsPerDay: opt.after.betsPerDay,
+      },
+      appliedParams: {
+        calibrationMode: nextConfig.calibrationMode,
+        l2Lambda: nextConfig.l2Lambda,
+        learningRate: nextConfig.learningRate,
+        recommendationOpenness: Math.round(nextConfig.recommendationOpenness ?? 50),
+        minBetWinProb: Number((nextConfig.minBetWinProb ?? 0).toFixed(2)),
+        minEvWin: nextConfig.minEvWin,
+        minEvPlace: nextConfig.minEvPlace,
+        minEvExotic: nextConfig.minEvExotic,
+        kellyFraction: nextConfig.kellyFraction,
+        maxStakePct: nextConfig.maxStakePct,
+        prioritizeHighHitFormats: nextConfig.prioritizeHighHitFormats !== false,
+        antiLateDriftFilter: nextConfig.antiLateDriftFilter === true,
+        enabledFormatsCount: nextConfig.enabledFormats.length,
+        targetRacesPerDay: Math.round(nextConfig.targetRacesPerDay ?? 0),
+      },
+      changedParams,
+    };
+
+    res.json({
+      ok: true,
+      summary: buildSummaryResponse(),
+      optimization,
+    });
+    } finally {
+      isAutoOptimizing = false;
+    }
   });
 
   app.post('/api/engine/reset', (_req, res) => {
@@ -2715,6 +3132,7 @@ async function startServer() {
       'Réinitialisation des paramètres optimaux Walk-Forward V2',
       simulationBets,
     );
+    restoreFrozenPreStartSnapshotsToEngine();
     settlePendingBetsFromEngine();
     res.json(buildSummaryResponse());
   });
@@ -3455,10 +3873,24 @@ async function startServer() {
       return a.reunionNum - b.reunionNum || a.courseNum - b.courseNum || a.raceId - b.raceId;
     });
 
+    const lossState = evaluateLossLimitState();
+    if (lossState.limitPct > 0 && lossState.locked) {
+      return res.status(400).json({
+        error: `Limite de perte active (${Math.round(lossState.limitPct * 100)} % · perte actuelle ${Math.abs(lossState.currentLossEur).toFixed(2)} €). Réinitialisez le stop-loss avant de valider de nouveaux paris.`,
+      });
+    }
+
     const { wallet } = computeSimulationWalletAndCurve();
     let remainingBalance = wallet.availableBalance;
+    const maxDailyStakeEur = Math.max(0, currentConfig.maxDailyAutoStakeEur ?? 0);
+    const todayTotalSimStake = simulationBets
+      .filter((b) => b.raceDate === getParisTodayDate())
+      .reduce((s, b) => s + b.stake, 0);
+    let remainingDailyBudget =
+      maxDailyStakeEur > 0 ? Number(Math.max(0, maxDailyStakeEur - todayTotalSimStake).toFixed(2)) : Infinity;
     const createdBets: SimulationBet[] = [];
     let skippedForBalanceCount = 0;
+    let skippedForDailyLimitCount = 0;
     let skippedTooCloseCount = 0;
 
     for (const summary of todayRaces) {
@@ -3481,11 +3913,13 @@ async function startServer() {
       const runnerNumbers = detail.runners.map((r) => r.numPmu);
 
       for (const t of detail.tickets) {
+        if (!Number.isFinite(t.ev) || t.ev <= 0) continue;
         const scaledStake = scaleRecommendedTicketToSimBankroll(
           t.recommendedStake,
           t.format,
           t.selection.length,
           currentConfig.bankroll,
+          wallet.currentBankroll,
         );
         if (scaledStake <= 0) continue;
         if (
@@ -3506,12 +3940,19 @@ async function startServer() {
         if (!check.valid) continue;
 
         const stake = Number(scaledStake.toFixed(2));
+        if (stake > remainingDailyBudget + 0.001) {
+          skippedForDailyLimitCount++;
+          continue;
+        }
         if (stake > remainingBalance + 0.001) {
           skippedForBalanceCount++;
           continue;
         }
 
         remainingBalance = Number((remainingBalance - stake).toFixed(2));
+        if (Number.isFinite(remainingDailyBudget)) {
+          remainingDailyBudget = Number((remainingDailyBudget - stake).toFixed(2));
+        }
 
         const settled = settleSimulationBet(t.format, t.selection, stake, t.estOdds, detail);
         const sep = PMU_RULES[t.format].ordered ? ' → ' : ' · ';
@@ -3552,6 +3993,11 @@ async function startServer() {
       }
     }
 
+    if (createdBets.length === 0 && skippedForDailyLimitCount > 0 && skippedForBalanceCount === 0) {
+      return res.status(400).json({
+        error: `Plafond journalier atteint (${maxDailyStakeEur.toFixed(0)} €/jour · déjà ${todayTotalSimStake.toFixed(2)} € engagés aujourd’hui).`,
+      });
+    }
     if (createdBets.length === 0 && skippedForBalanceCount > 0) {
       return res.status(400).json({
         error: `Solde disponible insuffisant (${wallet.availableBalance.toFixed(2)} € disponibles) pour engager les paris recommandés restants.`,
@@ -3570,6 +4016,7 @@ async function startServer() {
     res.status(createdBets.length > 0 ? 201 : 200).json({
       placedCount: createdBets.length,
       skippedForBalanceCount,
+      skippedForDailyLimitCount,
       skippedTooCloseCount,
       totalStakePlaced,
       bets: createdBets.map((b) => enrichSimulationBet(b, simulationBets)),

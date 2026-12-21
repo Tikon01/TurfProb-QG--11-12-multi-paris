@@ -39,7 +39,7 @@ export interface EngineConfig {
   minEvExotic: number;
   maxStakePct: number;
   bankroll: number;
-  stakeScalePct?: number; // 0..100 % — ajustement global des mises souhaitées
+  stakeScalePct?: number; // 0..300 % — ajustement global des mises jouées (réduire ou augmenter)
   enabledFormats: BetFormat[];
   recommendationOpenness?: number;
   minBetWinProb?: number;
@@ -59,6 +59,9 @@ export interface EngineConfig {
   notifyNtfyTopic?: string;
   prioritizeHighHitFormats?: boolean;
   antiLateDriftFilter?: boolean;
+  targetRacesPerDay?: number; // 0 = OFF, 1..30 = cible de courses jouées / journée PMU
+  excludeForeignRaces?: boolean; // Filtrer les courses hors France (FRA uniquement)
+  includeOfflinePmu?: boolean; // false = e-PMU Internet seul (défaut), true = e-PMU Internet + PMU Point de vente
 }
 
 export type TacticalRole =
@@ -158,6 +161,7 @@ export interface RecommendedTicket {
   isHit: boolean | null;
   payoutReturn: number;
   netProfit: number;
+  recommendedPool?: PmuPool;
 }
 
 export interface RaceSummary {
@@ -195,6 +199,7 @@ export interface RaceSummary {
   topWinPick: { numPmu: number; horseName: string; winProb: number; odds: number };
   topPlacePick: { numPmu: number; horseName: string; placeProb: number; estPlaceOdds: number };
   recommendedTicketsCount: number;
+  recordedBetsCount?: number;
   totalStake: number;
   totalReturn: number;
   netProfit: number;
@@ -204,6 +209,49 @@ export interface RaceSummary {
 export interface RaceDetail extends RaceSummary {
   runners: RunnerPrediction[];
   tickets: RecommendedTicket[];
+  recordedBets?: SimulationBet[];
+}
+
+export interface WalkForwardOptimizationMetrics {
+  roiPct: number;
+  hitRatePct: number;
+  betsCount: number;
+  netProfit: number;
+  sharpeRatio: number;
+  maxDrawdownPct: number;
+  compositeScore: number;
+  racesPerDay?: number;
+  betsPerDay?: number;
+}
+
+export interface WalkForwardOptimizationResult {
+  testedCombinations: number;
+  computeTimeMs: number;
+  improved: boolean;
+  before: WalkForwardOptimizationMetrics;
+  after: WalkForwardOptimizationMetrics;
+  appliedParams: {
+    calibrationMode: 'NONE' | 'PLATT' | 'PLATT_ISOTONIC';
+    l2Lambda: number;
+    learningRate: number;
+    recommendationOpenness: number;
+    minBetWinProb: number;
+    minEvWin: number;
+    minEvPlace: number;
+    minEvExotic: number;
+    kellyFraction: number;
+    maxStakePct: number;
+    prioritizeHighHitFormats: boolean;
+    antiLateDriftFilter: boolean;
+    enabledFormatsCount: number;
+    targetRacesPerDay?: number;
+    excludeForeignRaces?: boolean;
+  };
+  changedParams?: Array<{
+    label: string;
+    before: string;
+    after: string;
+  }>;
 }
 
 export type ScenarioStrategyType =
@@ -472,6 +520,9 @@ export interface TrackRecordSummary {
     v2CalRoiPct: number;
     v2CalNetProfit: number;
     v2BetsCount: number;
+    v2CalHitRatePct?: number;
+    racesPerDay?: number;
+    betsPerDay?: number;
     sharpeRatio: number;
     maxDrawdownPct: number;
   };
@@ -512,6 +563,7 @@ export interface SimulationBet {
   notifiedAt?: string;
   outcomeReason?: string;
   outcomeLesson?: string;
+  clvPct?: number; // Internal Closing Line Value vs official closing odds
 }
 
 export interface SimulationWallet {

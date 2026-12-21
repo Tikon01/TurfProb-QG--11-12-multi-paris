@@ -736,30 +736,110 @@ export function unorderedTopKProb(
   topK: number,
 ): number {
   const m = indices.length;
+  const n = winProbs.length;
+
+  // Helper: exact Harville-Stern ordered probability for a sequence [r0, r1, ...]
+  const orderedProb = (seq: number[]): number => {
+    let p = winProbs[seq[0]];
+    if (p <= 1e-9) return 0;
+    let rem = 1.0 - placeStrengths[seq[0]];
+    for (let pos = 1; pos < seq.length; pos++) {
+      const denom = Math.max(1e-5, rem);
+      const q = placeStrengths[seq[pos]];
+      p *= q / denom;
+      rem -= q;
+      if (p <= 1e-9) return 0;
+    }
+    return p;
+  };
+
+  // Exact Couplé Gagnant (m=2, topK=2)
   if (m === 2 && topK === 2) {
     const [a, b] = indices;
-    const pAB = winProbs[a] * (placeStrengths[b] / Math.max(1e-5, 1 - placeStrengths[a]));
-    const pBA = winProbs[b] * (placeStrengths[a] / Math.max(1e-5, 1 - placeStrengths[b]));
-    return Math.min(0.85, Math.max(1e-5, pAB + pBA));
+    const total = orderedProb([a, b]) + orderedProb([b, a]);
+    return Math.min(0.88, Math.max(1e-5, total));
   }
 
+  // Exact Couplé Placé (m=2, topK=3): P({a,b} in Top 3) = P(1,2) + sum_{c != a,b} P(a,c,b)+P(b,c,a)+P(c,a,b)+P(c,b,a)
   if (m === 2 && topK === 3) {
     const [a, b] = indices;
-    const cg = unorderedTopKProb([a, b], winProbs, placeStrengths, 2);
-    const sA = placeStrengths[a];
-    const sB = placeStrengths[b];
-    const pOther = Math.max(0.05, 1 - sA - sB);
-    const extra = (pOther * (sA * sB * 2.15)) / Math.max(0.08, 1 - 0.5 * pOther);
-    return Math.min(0.92, Math.max(cg, cg + extra));
+    let total = orderedProb([a, b]) + orderedProb([b, a]);
+    const wA = winProbs[a];
+    const wB = winProbs[b];
+    const qA = placeStrengths[a];
+    const qB = placeStrengths[b];
+    const dA = Math.max(1e-5, 1 - qA);
+    const dB = Math.max(1e-5, 1 - qB);
+
+    for (let c = 0; c < n; c++) {
+      if (c === a || c === b) continue;
+      const wC = winProbs[c];
+      const qC = placeStrengths[c];
+      const dC = Math.max(1e-5, 1 - qC);
+      const dAC = Math.max(1e-5, 1 - qA - qC);
+      const dBC = Math.max(1e-5, 1 - qB - qC);
+      total +=
+        wA * (qC / dA) * (qB / dAC) +
+        wB * (qC / dB) * (qA / dBC) +
+        wC * (qA / dC) * (qB / dAC) +
+        wC * (qB / dC) * (qA / dBC);
+    }
+    return Math.min(0.94, Math.max(1e-5, total));
   }
 
+  // Exact 2 sur 4 (m=2, topK=4): P({a,b} in Top 3) + exact sum over ordered (c,d) where one of {a,b} is 4th
+  // Uses Stern-flattened 4th-place weights q4 (gamma4 = 0.76) so heavy favorites are not over-predicted in 4th place.
   if (m === 2 && topK === 4) {
-    const cp = unorderedTopKProb(indices, winProbs, placeStrengths, 3);
     const [a, b] = indices;
-    const boost = 1 + 0.72 * Math.max(0.1, 1 - placeStrengths[a] - placeStrengths[b]);
-    return Math.min(0.94, Math.max(cp, cp * boost));
+    let total = unorderedTopKProb(indices, winProbs, placeStrengths, 3);
+    const wA = winProbs[a];
+    const wB = winProbs[b];
+    const qA = placeStrengths[a];
+    const qB = placeStrengths[b];
+    const dA = Math.max(1e-5, 1 - qA);
+    const dB = Math.max(1e-5, 1 - qB);
+
+    const q4Raw = placeStrengths.map((q) => Math.pow(Math.max(1e-6, q), 0.76));
+    const sumQ4 = q4Raw.reduce((s, v) => s + v, 0) || 1;
+    const q4 = q4Raw.map((v) => v / sumQ4);
+    const q4A = q4[a];
+    const q4B = q4[b];
+
+    for (let c = 0; c < n; c++) {
+      if (c === a || c === b) continue;
+      const wC = winProbs[c];
+      const qC = placeStrengths[c];
+      const q4C = q4[c];
+      const dC = Math.max(1e-5, 1 - qC);
+      const dAC = Math.max(1e-5, 1 - qA - qC);
+      const dBC = Math.max(1e-5, 1 - qB - qC);
+
+      for (let d = 0; d < n; d++) {
+        if (d === a || d === b || d === c) continue;
+        const qD = placeStrengths[d];
+        const q4D = q4[d];
+        const dCD = Math.max(1e-5, 1 - qC - qD);
+        const dACD4 = Math.max(1e-5, 1 - q4A - q4C - q4D);
+        const dBCD4 = Math.max(1e-5, 1 - q4B - q4C - q4D);
+
+        // b is 4th, {a, c, d} occupy 1..3 with c before d
+        total +=
+          (wA * (qC / dA) * (qD / dAC) +
+            wC * (qA / dC) * (qD / dAC) +
+            wC * (qD / dC) * (qA / dCD)) *
+          (q4B / dACD4);
+        // a is 4th, {b, c, d} occupy 1..3 with c before d
+        total +=
+          (wB * (qC / dB) * (qD / dBC) +
+            wC * (qB / dC) * (qD / dBC) +
+            wC * (qD / dC) * (qB / dCD)) *
+          (q4A / dBCD4);
+      }
+    }
+    return Math.min(0.96, Math.max(1e-5, total));
   }
 
+  // Exact Trio (m=3, topK=3): all 6 permutations
   if (m === 3 && topK === 3) {
     const perms = [
       [0, 1, 2],
@@ -771,45 +851,148 @@ export function unorderedTopKProb(
     ];
     let total = 0;
     for (const [i0, i1, i2] of perms) {
-      const a = indices[i0];
-      const b = indices[i1];
-      const c = indices[i2];
-      const d1 = Math.max(1e-4, 1 - placeStrengths[a]);
-      const d2 = Math.max(1e-4, 1 - placeStrengths[a] - placeStrengths[b]);
-      total += winProbs[a] * (placeStrengths[b] / d1) * (placeStrengths[c] / d2);
+      total += orderedProb([indices[i0], indices[i1], indices[i2]]);
     }
-    return Math.min(0.65, Math.max(1e-5, total));
+    return Math.min(0.70, Math.max(1e-5, total));
   }
 
+  // Exact Multi 4 (m=4, topK=4): all 24 permutations with Stern-flattened 4th-place weights
   if (m === 4 && topK === 4) {
-    const trioBase = unorderedTopKProb(indices.slice(0, 3), winProbs, placeStrengths, 3);
-    const d = indices[3];
-    const rem = Math.max(0.05, 1 - placeStrengths[indices[0]] - placeStrengths[indices[1]] - placeStrengths[indices[2]]);
-    return Math.min(0.45, Math.max(1e-6, trioBase * Math.min(0.85, (placeStrengths[d] / rem) * 3.2)));
+    const q4Raw = placeStrengths.map((q) => Math.pow(Math.max(1e-6, q), 0.76));
+    const sumQ4 = q4Raw.reduce((s, v) => s + v, 0) || 1;
+    const q4 = q4Raw.map((v) => v / sumQ4);
+    let total = 0;
+    for (let i0 = 0; i0 < 4; i0++) {
+      const r0 = indices[i0];
+      const w0 = winProbs[r0];
+      if (w0 <= 1e-9) continue;
+      const q0 = placeStrengths[r0];
+      const d1 = Math.max(1e-5, 1 - q0);
+      for (let i1 = 0; i1 < 4; i1++) {
+        if (i1 === i0) continue;
+        const r1 = indices[i1];
+        const q1 = placeStrengths[r1];
+        const p2 = w0 * (q1 / d1);
+        const d2 = Math.max(1e-5, 1 - q0 - q1);
+        for (let i2 = 0; i2 < 4; i2++) {
+          if (i2 === i0 || i2 === i1) continue;
+          const r2 = indices[i2];
+          const q2 = placeStrengths[r2];
+          const i3 = 6 - i0 - i1 - i2;
+          const r3 = indices[i3];
+          const d3 = Math.max(1e-5, 1 - q4[r0] - q4[r1] - q4[r2]);
+          total += p2 * (q2 / d2) * (q4[r3] / d3);
+        }
+      }
+    }
+    return Math.min(0.55, Math.max(1e-6, total));
   }
 
+  // Exact Multi 5 (m=5, topK=4): sum of 5 disjoint 4-horse Top-4 subsets
   if (m === 5 && topK === 4) {
     let sumProb = 0;
     for (let omit = 0; omit < 5; omit++) {
       const sub4 = indices.filter((_, idx) => idx !== omit);
       sumProb += unorderedTopKProb(sub4, winProbs, placeStrengths, 4);
     }
-    return Math.min(0.55, Math.max(1e-5, sumProb));
+    return Math.min(0.65, Math.max(1e-5, sumProb));
   }
 
+  // Exact Pick5 / Quinté désordre (m=5, topK=5): all 120 permutations with Stern-flattened 4th & 5th weights
   if (m === 5 && topK === 5) {
-    const multiBase = unorderedTopKProb(indices.slice(0, 4), winProbs, placeStrengths, 4);
-    const e = indices[4];
-    const sum4 =
-      placeStrengths[indices[0]] +
-      placeStrengths[indices[1]] +
-      placeStrengths[indices[2]] +
-      placeStrengths[indices[3]];
-    const rem = Math.max(0.05, 1 - sum4);
-    return Math.min(0.3, Math.max(1e-6, multiBase * Math.min(0.85, (placeStrengths[e] / rem) * 3.6)));
+    const q4Raw = placeStrengths.map((q) => Math.pow(Math.max(1e-6, q), 0.76));
+    const sumQ4 = q4Raw.reduce((s, v) => s + v, 0) || 1;
+    const q4 = q4Raw.map((v) => v / sumQ4);
+    const q5Raw = placeStrengths.map((q) => Math.pow(Math.max(1e-6, q), 0.70));
+    const sumQ5 = q5Raw.reduce((s, v) => s + v, 0) || 1;
+    const q5 = q5Raw.map((v) => v / sumQ5);
+    let total = 0;
+    for (let i0 = 0; i0 < 5; i0++) {
+      const a = indices[i0];
+      const wA = winProbs[a];
+      if (wA <= 1e-8) continue;
+      const qA = placeStrengths[a];
+      const d1 = Math.max(1e-5, 1 - qA);
+      for (let i1 = 0; i1 < 5; i1++) {
+        if (i1 === i0) continue;
+        const b = indices[i1];
+        const qB = placeStrengths[b];
+        const p2 = wA * (qB / d1);
+        const d2 = Math.max(1e-5, 1 - qA - qB);
+        for (let i2 = 0; i2 < 5; i2++) {
+          if (i2 === i0 || i2 === i1) continue;
+          const c = indices[i2];
+          const qC = placeStrengths[c];
+          const p3 = p2 * (qC / d2);
+          const d3 = Math.max(1e-5, 1 - q4[a] - q4[b] - q4[c]);
+          for (let i3 = 0; i3 < 5; i3++) {
+            if (i3 === i0 || i3 === i1 || i3 === i2) continue;
+            const d = indices[i3];
+            const i4 = 10 - i0 - i1 - i2 - i3;
+            const e = indices[i4];
+            const d4 = Math.max(1e-5, 1 - q5[a] - q5[b] - q5[c] - q5[d]);
+            total += p3 * (q4[d] / d3) * (q5[e] / d4);
+          }
+        }
+      }
+    }
+    return Math.min(0.45, Math.max(1e-6, total));
   }
 
   return 1e-4;
+}
+
+/**
+ * Realistic PMU 2sur4 unique-dividend estimator:
+ * Official PMU 2sur4 redistribution is 1 - takeoutRate (73.0% for 27% takeout).
+ * Applies gentle flat-dividend pari-mutuel compression (~74% on favs, ~72% mid, ~67% outsiders)
+ * modulated by field concentration without distorting global market payback.
+ */
+export function estimatePmuDeuxSurQuatreOdds(
+  pairIndices: [number, number],
+  mktWinProbs: number[],
+  mktPlaceStrengths: number[],
+  takeoutRate = 0.27,
+): number {
+  const n = mktWinProbs.length;
+  const [a, b] = pairIndices;
+  const pPair = unorderedTopKProb([a, b], mktWinProbs, mktPlaceStrengths, 4);
+  const payback = Math.max(0.65, Math.min(0.80, 1 - takeoutRate));
+
+  // Mild modulation by remaining-field Herfindahl concentration (flat fields pay slightly higher dividends)
+  let sumSq = 0;
+  let sumOther = 0;
+  for (let i = 0; i < n; i++) {
+    if (i !== a && i !== b) sumOther += mktPlaceStrengths[i];
+  }
+  const invOther = 1 / Math.max(1e-5, sumOther);
+  for (let i = 0; i < n; i++) {
+    if (i !== a && i !== b) {
+      const q = mktPlaceStrengths[i] * invOther;
+      sumSq += q * q;
+    }
+  }
+  const concFactor = Math.min(1.03, Math.max(0.97, 1.035 - 0.35 * sumSq));
+  const rawOdds = (payback * concFactor) / Math.max(0.015, pPair);
+  const rawProfit = Math.max(0.15, rawOdds - 1);
+  const compressed = 1 + 1.04 * Math.pow(rawProfit, 0.94);
+  return Number(Math.min(26, Math.max(1.4, compressed)).toFixed(2));
+}
+
+/**
+ * Realistic PMU Couplé Placé dividend estimator:
+ * Official PMU Couplé Placé redistribution is 1 - takeoutRate (76.0% for 24% takeout).
+ * Gentle 3-way pari-mutuel compression keeps implied payback uniformly around 72-76% across all brackets.
+ */
+export function estimatePmuCouplePlaceOdds(
+  mktPairTop3Prob: number,
+  takeoutRate = 0.24,
+): number {
+  const payback = Math.max(0.68, Math.min(0.82, 1 - takeoutRate));
+  const rawOdds = payback / Math.max(0.005, mktPairTop3Prob);
+  const rawProfit = Math.max(0.15, rawOdds - 1);
+  const compressed = 1 + 1.02 * Math.pow(rawProfit, 0.97);
+  return Number(Math.min(60, Math.max(1.4, compressed)).toFixed(2));
 }
 
 export function estimateSelectionMetrics(
@@ -894,9 +1077,16 @@ export function estimateSelectionMetrics(
         ? unorderedTopKProb(idxs, winProbs, placeStrengths, 4)
         : idxs.length === 4
           ? unorderedTopKProb(idxs, winProbs, placeStrengths, 4)
-          : Math.min(0.7, unorderedTopKProb(idxs.slice(0, 5), winProbs, placeStrengths, 4) * (idxs.length === 6 ? 1.55 : 2.1));
-    const mult = idxs.length === 4 ? 7.2 : idxs.length === 5 ? 3.8 : idxs.length === 6 ? 2.1 : 1.3;
-    const estOdds = Number(Math.min(1200, Math.max(2.5, avgOdds * mult)).toFixed(2));
+          : Math.min(0.75, unorderedTopKProb(idxs.slice(0, 5), winProbs, placeStrengths, 4) * (idxs.length === 6 ? 1.55 : 2.1));
+    const mktProb =
+      idxs.length === 5
+        ? unorderedTopKProb(idxs, mktWin, mktPlaceStrengths, 4)
+        : idxs.length === 4
+          ? unorderedTopKProb(idxs, mktWin, mktPlaceStrengths, 4)
+          : Math.min(0.75, unorderedTopKProb(idxs.slice(0, 5), mktWin, mktPlaceStrengths, 4) * (idxs.length === 6 ? 1.55 : 2.1));
+    const estOdds = Number(
+      Math.min(500, Math.max(2.2, (1 - rule.takeoutRate) / Math.max(0.002, mktProb))).toFixed(2),
+    );
     return {
       modelProb: Number(mProb.toFixed(4)),
       estOdds,
@@ -918,14 +1108,14 @@ export function estimateSelectionMetrics(
       break;
     case 'COUPLE_PLACE':
       topK = 3;
-      minOdds = 1.6;
-      maxOdds = 65;
-      minMkt = 0.01;
+      minOdds = 1.4;
+      maxOdds = 55;
+      minMkt = 0.008;
       break;
     case 'DEUX_SUR_QUATRE':
       topK = 4;
       minOdds = 1.5;
-      maxOdds = 45;
+      maxOdds = 28;
       minMkt = 0.015;
       break;
     case 'TRIO':
@@ -936,24 +1126,34 @@ export function estimateSelectionMetrics(
       break;
     case 'PICK5':
       topK = 5;
-      minOdds = 15.0;
+      minOdds = 2.5;
       maxOdds = 1200;
       minMkt = 0.0005;
       break;
     case 'QUINTE':
       topK = 5;
-      minOdds = 18.0;
+      minOdds = 3.0;
       maxOdds = 1500;
       minMkt = 0.0004;
       break;
   }
+
+  const computeComboEstOdds = (combo: number[], mktComboProb: number): number => {
+    if (format === 'DEUX_SUR_QUATRE' && combo.length === 2) {
+      return estimatePmuDeuxSurQuatreOdds([combo[0], combo[1]], mktWin, mktPlaceStrengths, rule.takeoutRate);
+    }
+    if (format === 'COUPLE_PLACE') {
+      return estimatePmuCouplePlaceOdds(mktComboProb, rule.takeoutRate);
+    }
+    return Number(Math.min(maxOdds, Math.max(minOdds, (1 - rule.takeoutRate) / Math.max(minMkt, mktComboProb))).toFixed(2));
+  };
 
   const kSize = Math.min(rule.selectionSize, idxs.length);
   if (idxs.length <= kSize) {
     const baseIdxs = idxs.slice(0, kSize);
     const modelProb = unorderedTopKProb(baseIdxs, winProbs, placeStrengths, topK);
     const mktProb = unorderedTopKProb(baseIdxs, mktWin, mktPlaceStrengths, topK);
-    const estOdds = Number(Math.min(maxOdds, Math.max(minOdds, (1 - rule.takeoutRate) / Math.max(minMkt, mktProb))).toFixed(2));
+    const estOdds = computeComboEstOdds(baseIdxs, mktProb);
     const ev = Number((modelProb * estOdds - 1).toFixed(4));
     return {
       modelProb: Number(modelProb.toFixed(4)),
@@ -983,7 +1183,7 @@ export function estimateSelectionMetrics(
   for (const combo of subCombos) {
     const pCombo = unorderedTopKProb(combo, winProbs, placeStrengths, topK);
     const mktCombo = unorderedTopKProb(combo, mktWin, mktPlaceStrengths, topK);
-    const oCombo = Math.min(maxOdds, Math.max(minOdds, (1 - rule.takeoutRate) / Math.max(minMkt, mktCombo)));
+    const oCombo = computeComboEstOdds(combo, mktCombo);
     sumProb += pCombo;
     sumExpectedMult += pCombo * oCombo;
     prodMiss *= 1 - Math.min(0.95, pCombo);
@@ -1066,19 +1266,24 @@ export function scaleStakeToSimBankroll(
   format: BetFormat,
   selectionLength: number,
   configBankroll: number,
+  simBankroll: number = STARTING_SIM_BANKROLL,
 ): number {
   const rule = PMU_RULES[format];
   if (!rule || !Number.isFinite(recommendedStake) || recommendedStake <= 0) return 0;
   const isMultiChoice = selectionLength > rule.selectionSize;
   const step = isMultiChoice && rule.flexiAllowed ? 0.5 : 1;
   const minAllowed = isMultiChoice && rule.flexiAllowed ? rule.minStakeEur : rule.baseStakeEuro;
-  if (!Number.isFinite(configBankroll) || configBankroll <= STARTING_SIM_BANKROLL) {
-    return Number(recommendedStake.toFixed(2));
+  const refBk = Number.isFinite(configBankroll) && configBankroll > 0 ? configBankroll : STARTING_SIM_BANKROLL;
+  const liveBk =
+    Number.isFinite(simBankroll) && simBankroll > 0 ? Math.max(50, simBankroll) : STARTING_SIM_BANKROLL;
+  const ratio = liveBk / refBk;
+  if (Math.abs(ratio - 1) < 0.02) {
+    return Number(Math.max(minAllowed, recommendedStake).toFixed(2));
   }
-  const ratio = STARTING_SIM_BANKROLL / configBankroll;
   const raw = recommendedStake * ratio;
   const rounded = Math.round(raw / step) * step;
-  return Number(Math.max(minAllowed, Math.min(recommendedStake, rounded)).toFixed(2));
+  const maxSafeStake = Math.max(minAllowed, Math.min(recommendedStake * 3, liveBk * 0.15));
+  return Number(Math.max(minAllowed, Math.min(maxSafeStake, rounded)).toFixed(2));
 }
 
 export function getTicketSignature(format: BetFormat, selection: number[]): string {

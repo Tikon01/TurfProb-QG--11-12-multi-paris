@@ -142,21 +142,31 @@ export function computeRaceReadability(race: {
 }
 
 /**
- * Generates deterministic Plackett-Luce finishing orders (top 5 numPmus)
- * calibrated from both winProb (first rank) and placeStrength (subsequent ranks).
+ * Generates deterministic Harville-Stern Plackett-Luce finishing orders (top 5 numPmus)
+ * using distinct positional exponents (gamma2=0.84, gamma3+=0.76) blended with calibrated placeProb.
  */
 function simulatePlackettLuceOrders(
   raceId: number,
   runners: RunnerPrediction[],
-  simCount = 700,
+  simCount = 1000,
 ): number[][] {
   const n = runners.length;
   if (n === 0) return [];
   const kMax = Math.min(5, n);
   const rng = createSeededRng(raceId * 2654435761 + n * 97);
 
+  const sumPlace = runners.reduce((s, r) => s + Math.max(1e-4, r.placeProb), 0) || 1;
   const w1 = runners.map((r) => Math.max(1e-4, r.winProb));
-  const wPlace = runners.map((r) => Math.max(1e-4, 0.35 * r.winProb + 0.65 * r.placeProb));
+  const w2 = runners.map((r) => {
+    const stern = Math.pow(Math.max(1e-4, r.winProb), 0.84);
+    const calP = Math.max(1e-4, r.placeProb) / sumPlace;
+    return 0.55 * stern + 0.45 * calP;
+  });
+  const w3 = runners.map((r) => {
+    const stern = Math.pow(Math.max(1e-4, r.winProb), 0.76);
+    const calP = Math.max(1e-4, r.placeProb) / sumPlace;
+    return 0.45 * stern + 0.55 * calP;
+  });
 
   const orders: number[][] = new Array(simCount);
   const used = new Uint8Array(n);
@@ -166,7 +176,7 @@ function simulatePlackettLuceOrders(
     const order: number[] = [];
 
     for (let pos = 0; pos < kMax; pos++) {
-      const weights = pos === 0 ? w1 : wPlace;
+      const weights = pos === 0 ? w1 : pos === 1 ? w2 : w3;
       let totalW = 0;
       for (let i = 0; i < n; i++) {
         if (!used[i]) totalW += weights[i];
@@ -362,18 +372,24 @@ function makeLeg(
 }
 
 /**
- * Computes mutually-exclusive Multi-Outcome Kelly fractions using projected gradient ascent
- * on E[log(1 + sum(f_i * B_i - f_j))], preventing over-betting when backing multiple horses in the same race.
+ * Computes Multi-Outcome Kelly fractions via projected gradient ascent on E[log(wealth)].
+ * - For GAGNANT (mutually exclusive): exact closed-form gradient over single-winner states.
+ * - For PLACE (non-mutually exclusive): uses Plackett-Luce joint podium co-occurrences so
+ *   simultaneous 2-horse or 3-horse place hits are modeled accurately.
  */
 function solveMultiOutcomeKelly(
   probs: number[],
   odds: number[],
   kellyFraction: number,
   maxTotalFrac: number,
+  jointPlaceContext?: {
+    selectedNumPmus: number[];
+    orders: number[][];
+    kPlaces: number;
+  },
 ): number[] {
   const k = probs.length;
   if (k === 0) return [];
-  const p0 = Math.max(0, 1 - probs.reduce((s, p) => s + p, 0));
   const f = new Array<number>(k).fill(0);
 
   // Initialize with clipped single-Kelly
@@ -384,34 +400,86 @@ function solveMultiOutcomeKelly(
     }
   }
 
-  // Projected gradient ascent (40 steps, fast & strictly concave)
-  const step = 0.04;
-  for (let iter = 0; iter < 40; iter++) {
-    const sumF = f.reduce((s, v) => s + v, 0);
-    const grad = new Array<number>(k).fill(0);
-
-    for (let j = 0; j < k; j++) {
-      let g = 0;
-      for (let i = 0; i < k; i++) {
-        const wealth = Math.max(0.05, 1 - sumF + f[i] * odds[i]);
-        if (i === j) {
-          g += probs[i] * ((odds[i] - 1) / wealth);
-        } else {
-          g -= probs[i] / wealth;
+  if (jointPlaceContext && jointPlaceContext.orders.length > 0) {
+    // Joint non-mutually-exclusive Place Kelly over Plackett-Luce podium draws (compact bitmask states)
+    const { selectedNumPmus, orders, kPlaces } = jointPlaceContext;
+    const stateCounts = new Map<number, number>();
+    const totalOrders = orders.length;
+    for (let s = 0; s < totalOrders; s++) {
+      const ord = orders[s];
+      let mask = 0;
+      const limit = Math.min(kPlaces, ord.length);
+      for (let j = 0; j < k; j++) {
+        const target = selectedNumPmus[j];
+        for (let p = 0; p < limit; p++) {
+          if (ord[p] === target) {
+            mask |= 1 << j;
+            break;
+          }
         }
       }
-      const wealth0 = Math.max(0.05, 1 - sumF);
-      g -= p0 / wealth0;
-      grad[j] = g;
+      stateCounts.set(mask, (stateCounts.get(mask) ?? 0) + 1);
+    }
+    const states: Array<{ mask: number; prob: number }> = [];
+    for (const [mask, cnt] of stateCounts.entries()) {
+      states.push({ mask, prob: cnt / totalOrders });
     }
 
-    for (let j = 0; j < k; j++) {
-      f[j] = Math.max(0, f[j] + step * grad[j]);
+    const step = 0.04;
+    for (let iter = 0; iter < 40; iter++) {
+      const sumF = f.reduce((s, v) => s + v, 0);
+      const grad = new Array<number>(k).fill(0);
+      for (const st of states) {
+        let payoff = 0;
+        for (let i = 0; i < k; i++) {
+          if ((st.mask & (1 << i)) !== 0) payoff += f[i] * odds[i];
+        }
+        const wealth = Math.max(0.05, 1 - sumF + payoff);
+        const wFactor = st.prob / wealth;
+        for (let j = 0; j < k; j++) {
+          const hit = (st.mask & (1 << j)) !== 0;
+          grad[j] += wFactor * (hit ? odds[j] - 1 : -1);
+        }
+      }
+      for (let j = 0; j < k; j++) {
+        f[j] = Math.max(0, f[j] + step * grad[j]);
+      }
+      const newSum = f.reduce((s, v) => s + v, 0);
+      if (newSum > 0.45) {
+        const scale = 0.45 / newSum;
+        for (let j = 0; j < k; j++) f[j] *= scale;
+      }
     }
-    const newSum = f.reduce((s, v) => s + v, 0);
-    if (newSum > 0.45) {
-      const scale = 0.45 / newSum;
-      for (let j = 0; j < k; j++) f[j] *= scale;
+  } else {
+    const p0 = Math.max(0, 1 - probs.reduce((s, p) => s + p, 0));
+    const step = 0.04;
+    for (let iter = 0; iter < 40; iter++) {
+      const sumF = f.reduce((s, v) => s + v, 0);
+      const grad = new Array<number>(k).fill(0);
+
+      for (let j = 0; j < k; j++) {
+        let g = 0;
+        for (let i = 0; i < k; i++) {
+          const wealth = Math.max(0.05, 1 - sumF + f[i] * odds[i]);
+          if (i === j) {
+            g += probs[i] * ((odds[i] - 1) / wealth);
+          } else {
+            g -= probs[i] / wealth;
+          }
+        }
+        const wealth0 = Math.max(0.05, 1 - sumF);
+        g -= p0 / wealth0;
+        grad[j] = g;
+      }
+
+      for (let j = 0; j < k; j++) {
+        f[j] = Math.max(0, f[j] + step * grad[j]);
+      }
+      const newSum = f.reduce((s, v) => s + v, 0);
+      if (newSum > 0.45) {
+        const scale = 0.45 / newSum;
+        for (let j = 0; j < k; j++) f[j] *= scale;
+      }
     }
   }
 
@@ -456,13 +524,24 @@ export function computeCustomDutchingPlan(
 
   const odds = selected.map((r) => (market === 'GAGNANT' ? r.currentOdds : r.estPlaceOdds));
   const probs = selected.map((r) => (market === 'GAGNANT' ? r.winProb : r.placeProb));
+  const orders = simulatePlackettLuceOrders(race.raceId, race.runners, 800);
+  const effRunners = Math.min(race.runnersCount || race.runners.length, race.runners.length);
+  const kPlaces = effRunners <= 7 ? 2 : 3;
 
   let rawStakes: number[] = [];
   if (mode === 'EQUAL_RETURN') {
     const invSum = odds.reduce((s, o) => s + 1 / Math.max(1.05, o), 0) || 1;
     rawStakes = odds.map((o) => (totalBudget * (1 / Math.max(1.05, o))) / invSum);
   } else {
-    const kellyWeights = solveMultiOutcomeKelly(probs, odds, config.kellyFraction || 0.25, 0.35);
+    const kellyWeights = solveMultiOutcomeKelly(
+      probs,
+      odds,
+      config.kellyFraction || 0.25,
+      0.35,
+      market === 'PLACE'
+        ? { selectedNumPmus: selected.map((r) => r.numPmu), orders, kPlaces }
+        : undefined,
+    );
     const kSum = kellyWeights.reduce((s, v) => s + v, 0);
     if (kSum > 1e-4) {
       rawStakes = kellyWeights.map((w) => (totalBudget * w) / kSum);
@@ -492,8 +571,6 @@ export function computeCustomDutchingPlan(
   });
 
   const actualTotalStake = Number(allocations.reduce((s, a) => s + a.stake, 0).toFixed(2));
-  const orders = simulatePlackettLuceOrders(race.raceId, race.runners, 500);
-  const effRunners = Math.min(race.runnersCount || race.runners.length, race.runners.length);
   const format: BetFormat = market === 'GAGNANT' ? 'SIMPLE_GAGNANT' : 'SIMPLE_PLACE';
 
   let hitAny = 0;
@@ -632,7 +709,7 @@ export function buildRaceScenarioBundle(
   const maxAssoc = config.champReduitMaxAssoc ?? 3;
   const preferFlexi = config.preferFlexi ?? true;
   const userStakeScale =
-    Math.max(0, Math.min(100, typeof config.stakeScalePct === 'number' && Number.isFinite(config.stakeScalePct) ? config.stakeScalePct : 100)) / 100;
+    Math.max(0, Math.min(300, typeof config.stakeScalePct === 'number' && Number.isFinite(config.stakeScalePct) ? config.stakeScalePct : 100)) / 100;
 
   if (userStakeScale <= 0) {
     return {
@@ -707,7 +784,15 @@ export function buildRaceScenarioBundle(
       const oddsArr = dutchRunners.map((r) => (usePlaceDutch ? r.estPlaceOdds : r.currentOdds));
       const probsArr = dutchRunners.map((r) => (usePlaceDutch ? r.placeProb : r.winProb));
       const invSum = oddsArr.reduce((s, o) => s + 1 / Math.max(1.05, o), 0) || 1;
-      const kellyW = solveMultiOutcomeKelly(probsArr, oddsArr, config.kellyFraction, 0.3);
+      const kellyW = solveMultiOutcomeKelly(
+        probsArr,
+        oddsArr,
+        config.kellyFraction,
+        0.3,
+        usePlaceDutch
+          ? { selectedNumPmus: dutchRunners.map((r) => r.numPmu), orders, kPlaces: effRunners <= 7 ? 2 : 3 }
+          : undefined,
+      );
       const kSum = kellyW.reduce((s, v) => s + v, 0);
 
       const legs: ScenarioLeg[] = [];
@@ -1121,6 +1206,35 @@ export function buildRaceScenarioBundle(
     }
   }
 
+  // Certainty-weighted stake scaling: amplify stakes on high hit-probability positive-EV scenarios
+  for (let i = 0; i < scenarios.length; i++) {
+    const s = scenarios[i];
+    if (s.hitAnyProb >= 0.50 && s.expectedRoiPct >= 4 && s.legs.length > 0) {
+      const pNorm = Math.min(1, (s.hitAnyProb - 0.50) / 0.35);
+      const evNorm = Math.min(1, (s.expectedRoiPct - 4) / 22);
+      const readFactor = readabilityScore >= 58 ? 1.08 : readabilityScore < 42 ? 0.90 : 1.0;
+      const boost = Math.min(1.85, 1 + pNorm * (0.25 + 0.55 * evNorm) * readFactor);
+      if (boost > 1.05) {
+        const boostedLegs = s.legs.map((leg) => {
+          const rule = PMU_RULES[leg.format];
+          const step = leg.isFlexi || (rule && rule.stakeStepEur === 0.5) ? 0.5 : 1;
+          const nextStake = Number((Math.round((leg.stake * boost) / step) * step).toFixed(2));
+          return {
+            ...leg,
+            stake: Math.max(leg.stake, nextStake),
+            potentialPayout: Number((Math.max(leg.stake, nextStake) * leg.estOdds).toFixed(2)),
+          };
+        });
+        const metrics = evaluateScenarioPortfolio(boostedLegs, orders, effRunners, isEventRace);
+        scenarios[i] = {
+          ...s,
+          legs: boostedLegs,
+          ...metrics,
+        };
+      }
+    }
+  }
+
   // Sort scenarios according to user's Multi-Bet risk profile
   scenarios.sort((a, b) => {
     const scoreOf = (s: MultiBetScenario) => {
@@ -1172,7 +1286,7 @@ export function buildDailyProPlan(
 ): DailyProPlan {
   const bankroll = config.bankroll || 200;
   const userStakeScale =
-    Math.max(0, Math.min(100, typeof config.stakeScalePct === 'number' && Number.isFinite(config.stakeScalePct) ? config.stakeScalePct : 100)) / 100;
+    Math.max(0, Math.min(300, typeof config.stakeScalePct === 'number' && Number.isFinite(config.stakeScalePct) ? config.stakeScalePct : 100)) / 100;
   const dailyBudgetPct = config.dailyBudgetPct ?? 0.15;
   const dailyStopLossPct = config.dailyStopLossPct ?? 0.08;
   const minHitProb = config.minScenarioHitProb ?? 0.40;

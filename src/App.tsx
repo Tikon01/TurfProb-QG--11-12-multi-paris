@@ -1146,8 +1146,7 @@ export default function App() {
                   onConfigDraftSaved={handleEngineConfigDraftSaved}
                   onNotify={showToast}
                   onSummaryUpdated={(next, msg) => {
-                    setSummary(next);
-                    setSyncVersion((v) => v + 1);
+                    handleEngineConfigDraftSaved(next.config, next);
                     showToast(msg);
                   }}
                 />

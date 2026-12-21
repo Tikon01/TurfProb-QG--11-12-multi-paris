@@ -80,7 +80,7 @@ service cloud.firestore {
         && data.minEvExotic is number && data.minEvExotic >= -0.5 && data.minEvExotic <= 2
         && data.maxStakePct is number && data.maxStakePct > 0 && data.maxStakePct <= 0.5
         && data.bankroll is number && data.bankroll >= 50 && data.bankroll <= 10000000
-        && (!('stakeScalePct' in data) || (data.stakeScalePct is number && data.stakeScalePct >= 0 && data.stakeScalePct <= 100))
+        && (!('stakeScalePct' in data) || (data.stakeScalePct is number && data.stakeScalePct >= 0 && data.stakeScalePct <= 300))
         && data.enabledFormats is list
         && data.enabledFormats.size() >= 1
         && data.enabledFormats.size() <= 14

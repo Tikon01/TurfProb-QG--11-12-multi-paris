@@ -142,7 +142,7 @@ export function sanitizeEngineSettingsForFirestore(
   };
 
   if (typeof cfg.stakeScalePct === 'number' && Number.isFinite(cfg.stakeScalePct)) {
-    out.stakeScalePct = Math.round(clampNum(cfg.stakeScalePct, 0, 100, 100));
+    out.stakeScalePct = Math.round(clampNum(cfg.stakeScalePct, 0, 300, 100));
   }
   if (typeof cfg.recommendationOpenness === 'number' && Number.isFinite(cfg.recommendationOpenness)) {
     out.recommendationOpenness = clampNum(cfg.recommendationOpenness, 0, 100, 50);

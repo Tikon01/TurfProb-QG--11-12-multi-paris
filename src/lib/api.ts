@@ -13,6 +13,7 @@ import type {
   SimulationWallet,
   TacticalRole,
   TrackRecordSummary,
+  WalkForwardOptimizationResult,
 } from '../types/turf';
 
 export const TACTICAL_ROLE_LABELS: Record<TacticalRole, string> = {
@@ -408,6 +409,22 @@ export async function recalibrateEngine(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ config, note }),
+    }),
+  );
+}
+
+export async function autoOptimizeEngine(
+  config?: EngineConfig,
+): Promise<{
+  ok: boolean;
+  summary: TrackRecordSummary;
+  optimization: WalkForwardOptimizationResult;
+}> {
+  return handleJson(
+    await apiFetch('/api/engine/auto-optimize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config ? { config } : {}),
     }),
   );
 }

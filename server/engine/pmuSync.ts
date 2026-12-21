@@ -1289,6 +1289,8 @@ export async function syncLiveOddsForRace(race: RawRace, persistCache = true): P
   };
 }
 
+const lastFarRaceLivePollMs = new Map<number, number>();
+
 export async function syncLiveOddsForTodayOpenRaces(dataset: LoadedDataset): Promise<{
   updatedRaces: number;
   newlyFinished: number;
@@ -1297,16 +1299,37 @@ export async function syncLiveOddsForTodayOpenRaces(dataset: LoadedDataset): Pro
 }> {
   const todayParis = getParisTodayDate();
   const nowMs = Date.now();
-  const activeToday = dataset.races.filter((r) => {
-    if (r.raceDate !== todayParis) return false;
-    if (!r.isFinished) return true;
-    const minExpectedOrder = Math.min(5, r.runnersCount || r.runners.length || 5);
-    if (r.officialOrder.length < minExpectedOrder) {
+  const FAR_RACE_POLL_MS = 3 * 60_000;
+  const PRIORITY_WINDOW_MS = 40 * 60_000;
+
+  const activeToday = dataset.races
+    .filter((r) => {
+      if (r.raceDate !== todayParis) return false;
       const startMs = Date.parse(r.startTime);
-      return !Number.isFinite(startMs) || nowMs - startMs < 2 * 3600_000;
-    }
-    return false;
-  });
+      const msToStart = Number.isFinite(startMs) ? startMs - nowMs : null;
+
+      if (!r.isFinished) {
+        // Always poll races within T-40 min → T+∞ (running/imminent) on every 30s tick
+        // so T-30, T-15, T-5 and T-1 odds curve snapshots are captured cleanly.
+        if (msToStart === null || msToStart <= PRIORITY_WINDOW_MS) {
+          return true;
+        }
+        // Throttle distant races (>40 min away) to every 3 minutes to avoid PMU rate limits
+        const lastPoll = lastFarRaceLivePollMs.get(r.raceId) ?? 0;
+        if (nowMs - lastPoll >= FAR_RACE_POLL_MS) {
+          lastFarRaceLivePollMs.set(r.raceId, nowMs);
+          return true;
+        }
+        return false;
+      }
+
+      const minExpectedOrder = Math.min(5, r.runnersCount || r.runners.length || 5);
+      if (r.officialOrder.length < minExpectedOrder) {
+        return !Number.isFinite(startMs) || nowMs - startMs < 2 * 3600_000;
+      }
+      return false;
+    })
+    .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
 
   if (activeToday.length === 0) {
     return {
@@ -1320,7 +1343,7 @@ export async function syncLiveOddsForTodayOpenRaces(dataset: LoadedDataset): Pro
   const changedRaces: RawRace[] = [];
   let newlyFinished = 0;
 
-  await mapWithConcurrency(activeToday, 8, async (race) => {
+  await mapWithConcurrency(activeToday, 6, async (race) => {
     const status = await syncLiveOddsForRace(race, false);
     if (status.changed) {
       changedRaces.push(race);

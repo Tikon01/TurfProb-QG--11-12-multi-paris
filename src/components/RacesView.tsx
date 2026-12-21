@@ -373,7 +373,17 @@ export function RacesView({
                         G: #{r.topWinPick.numPmu} {r.topWinPick.horseName} ({(r.topWinPick.winProb * 100).toFixed(0)}%)
                       </span>
                       <span className="font-mono-num shrink-0">
-                        {r.recommendedTicketsCount > 0 ? `${r.recommendedTicketsCount} EV+` : 'Pass'}
+                        {r.recommendedTicketsCount > 0 ? (
+                          <span className="text-teal-700 dark:text-teal-400 font-semibold">
+                            {r.recommendedTicketsCount} EV+
+                          </span>
+                        ) : (r.recordedBetsCount ?? 0) > 0 ? (
+                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                            {r.recordedBetsCount} joué{(r.recordedBetsCount ?? 0) > 1 ? 's' : ''}
+                          </span>
+                        ) : (
+                          'Pass'
+                        )}
                         {r.hasLateSteamer ? ' · Steamer' : ''}
                       </span>
                     </div>
@@ -498,97 +508,165 @@ export function RacesView({
                         </span>
                       </div>
                     </div>
-                    {detail.tickets.length === 0 ? (
+                    {detail.tickets.length === 0 && (!detail.recordedBets || detail.recordedBets.length === 0) ? (
                       <div className="px-5 py-4 text-xs text-slate-500 dark:text-slate-400">
                         Aucun format PMU ne dépasse les seuils d’espérance mathématique (EV) après prélèvement sur cette
                         course. Discipline de non-jeu respectée.
                       </div>
                     ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse text-xs">
-                          <thead>
-                            <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 text-slate-500 dark:text-slate-400">
-                              <th className="py-2 px-4">Format</th>
-                              <th className="py-2 px-3">Sélection</th>
-                              <th className="py-2 px-3 text-right">Prob.</th>
-                              <th className="py-2 px-3 text-right">Cote est.</th>
-                              <th className="py-2 px-3 text-right">EV net</th>
-                              <th className="py-2 px-3 text-right">Mise Kelly</th>
-                              <th className="py-2 px-3 text-right">Résultat</th>
-                              <th className="py-2 px-4 text-right">Action</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                            {detail.tickets.map((t, idx) => {
-                              const simKey = `${detail.raceId}-${t.format}-${idx}`;
-                              return (
-                                <tr key={simKey} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                                  <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                                    {t.label}
-                                    <span className="ml-1.5 text-slate-400 font-mono-num">
-                                      (-{(t.takeoutRate * 100).toFixed(0)}%)
-                                    </span>
-                                  </td>
-                                  <td className="py-2.5 px-3 font-mono-num text-slate-800 dark:text-slate-200">
-                                    {t.selection.map((n) => `#${n}`).join(' · ')}
-                                    <span className="block text-[11px] font-sans text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
-                                      {t.selectionNames.join(', ')}
-                                    </span>
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono-num">
-                                    {(t.modelProb * 100).toFixed(1)}%
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono-num">{fmtOdds(t.estOdds)}</td>
-                                  <td className="py-2.5 px-3 text-right font-mono-num font-medium text-teal-700 dark:text-teal-400">
-                                    {fmtPct(t.ev * 100, true, 1)}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-slate-900 dark:text-slate-100">
-                                    {fmtEur(t.recommendedStake)}
-                                  </td>
-                                  <td
-                                    className={`py-2.5 px-3 text-right font-mono-num font-semibold whitespace-nowrap ${
-                                      t.isHit === true
-                                        ? 'text-emerald-700 dark:text-emerald-400'
-                                        : t.isHit === false
-                                          ? 'text-rose-600 dark:text-rose-400'
-                                          : 'text-slate-500'
-                                    }`}
-                                  >
-                                    {t.isHit === true
-                                      ? `Gagné (${fmtEur(t.netProfit, true)})`
-                                      : t.isHit === false
-                                        ? `Perdu (${fmtEur(t.netProfit, true)})`
-                                        : 'En attente'}
-                                  </td>
-                                  <td className="py-2.5 px-4 text-right">
-                                    <button
-                                      type="button"
-                                      disabled={simulatingKey === simKey || !raceBetting.allowed}
-                                      title={raceBetting.reason}
-                                      onClick={() =>
-                                        handleQuickSimulate(
-                                          detail.raceId,
-                                          t.format,
-                                          t.selection,
-                                          t.recommendedStake,
-                                          simKey,
-                                        )
-                                      }
-                                      className="px-2.5 py-1 text-[11px] font-medium text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800 rounded hover:bg-teal-50 dark:hover:bg-teal-950/60 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
-                                    >
-                                      {simulatingKey === simKey
-                                        ? 'Envoi...'
-                                        : raceBetting.allowed
-                                          ? 'Simuler'
-                                          : 'Fermé'}
-                                    </button>
-                                  </td>
+                      <>
+                        {detail.tickets.length > 0 && (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse text-xs">
+                              <thead>
+                                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 text-slate-500 dark:text-slate-400">
+                                  <th className="py-2 px-4">Format</th>
+                                  <th className="py-2 px-3">Sélection</th>
+                                  <th className="py-2 px-3 text-right">Prob.</th>
+                                  <th className="py-2 px-3 text-right">Cote est.</th>
+                                  <th className="py-2 px-3 text-right">EV net</th>
+                                  <th className="py-2 px-3 text-right">Mise Kelly</th>
+                                  <th className="py-2 px-3 text-right">Résultat</th>
+                                  <th className="py-2 px-4 text-right">Action</th>
                                 </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                {detail.tickets.map((t, idx) => {
+                                  const simKey = `${detail.raceId}-${t.format}-${idx}`;
+                                  return (
+                                    <tr key={simKey} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                                      <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                        {t.label}
+                                        <span className="ml-1.5 text-slate-400 font-mono-num">
+                                          (-{(t.takeoutRate * 100).toFixed(0)}%)
+                                        </span>
+                                      </td>
+                                      <td className="py-2.5 px-3 font-mono-num text-slate-800 dark:text-slate-200">
+                                        {t.selection.map((n) => `#${n}`).join(' · ')}
+                                        <span className="block text-[11px] font-sans text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
+                                          {t.selectionNames.join(', ')}
+                                        </span>
+                                      </td>
+                                      <td className="py-2.5 px-3 text-right font-mono-num">
+                                        {(t.modelProb * 100).toFixed(1)}%
+                                      </td>
+                                      <td className="py-2.5 px-3 text-right font-mono-num">{fmtOdds(t.estOdds)}</td>
+                                      <td className="py-2.5 px-3 text-right font-mono-num font-medium text-teal-700 dark:text-teal-400">
+                                        {fmtPct(t.ev * 100, true, 1)}
+                                      </td>
+                                      <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-slate-900 dark:text-slate-100">
+                                        {fmtEur(t.recommendedStake)}
+                                      </td>
+                                      <td
+                                        className={`py-2.5 px-3 text-right font-mono-num font-semibold whitespace-nowrap ${
+                                          t.isHit === true
+                                            ? 'text-emerald-700 dark:text-emerald-400'
+                                            : t.isHit === false
+                                              ? 'text-rose-600 dark:text-rose-400'
+                                              : 'text-slate-500'
+                                        }`}
+                                      >
+                                        {t.isHit === true
+                                          ? `Gagné (${fmtEur(t.netProfit, true)})`
+                                          : t.isHit === false
+                                            ? `Perdu (${fmtEur(t.netProfit, true)})`
+                                            : 'En attente'}
+                                      </td>
+                                      <td className="py-2.5 px-4 text-right">
+                                        <button
+                                          type="button"
+                                          disabled={simulatingKey === simKey || !raceBetting.allowed}
+                                          title={raceBetting.reason}
+                                          onClick={() =>
+                                            handleQuickSimulate(
+                                              detail.raceId,
+                                              t.format,
+                                              t.selection,
+                                              t.recommendedStake,
+                                              simKey,
+                                            )
+                                          }
+                                          className="px-2.5 py-1 text-[11px] font-medium text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800 rounded hover:bg-teal-50 dark:hover:bg-teal-950/60 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                                        >
+                                          {simulatingKey === simKey
+                                            ? 'Envoi...'
+                                            : raceBetting.allowed
+                                              ? 'Simuler'
+                                              : 'Fermé'}
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                        {detail.recordedBets && detail.recordedBets.length > 0 && (
+                          <div className={detail.tickets.length > 0 ? 'border-t border-slate-200 dark:border-slate-800' : ''}>
+                            <div className="px-5 py-2.5 bg-emerald-50/60 dark:bg-emerald-950/25 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <span className="font-semibold text-emerald-900 dark:text-emerald-300">
+                                Paris enregistrés en simulation sur cette course ({detail.recordedBets.length})
+                              </span>
+                              {detail.tickets.length === 0 && (
+                                <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                                  Validés avant départ aux cotes et réglages en vigueur au moment du pari
+                                </span>
+                              )}
+                            </div>
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left border-collapse text-xs">
+                                <thead>
+                                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 text-slate-500 dark:text-slate-400">
+                                    <th className="py-2 px-4">Format</th>
+                                    <th className="py-2 px-3">Sélection</th>
+                                    <th className="py-2 px-3 text-right">Cote au pari</th>
+                                    <th className="py-2 px-3 text-right">Mise jouée</th>
+                                    <th className="py-2 px-3 text-right">Résultat</th>
+                                    <th className="py-2 px-4 text-right">Origine</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                  {detail.recordedBets.map((b) => (
+                                    <tr key={b.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                                      <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                        {FORMAT_LABELS[b.betFormat] ?? b.betFormat}
+                                      </td>
+                                      <td className="py-2.5 px-3 font-mono-num text-slate-800 dark:text-slate-200">
+                                        {b.selectionLabel || b.selection.map((n) => `#${n}`).join(' · ')}
+                                      </td>
+                                      <td className="py-2.5 px-3 text-right font-mono-num">
+                                        {fmtOdds(b.oddsAtBet)}
+                                      </td>
+                                      <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-slate-900 dark:text-slate-100">
+                                        {fmtEur(b.stake)}
+                                      </td>
+                                      <td
+                                        className={`py-2.5 px-3 text-right font-mono-num font-semibold whitespace-nowrap ${
+                                          b.status === 'WON'
+                                            ? 'text-emerald-700 dark:text-emerald-400'
+                                            : b.status === 'LOST'
+                                              ? 'text-rose-600 dark:text-rose-400'
+                                              : 'text-amber-700 dark:text-amber-400'
+                                        }`}
+                                      >
+                                        {b.status === 'WON'
+                                          ? `Gagné (${fmtEur(b.netProfit, true)})`
+                                          : b.status === 'LOST'
+                                            ? `Perdu (${fmtEur(b.netProfit, true)})`
+                                            : 'En attente'}
+                                      </td>
+                                      <td className="py-2.5 px-4 text-right font-mono-num text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                        {b.autoPlaced ? 'Auto avant départ' : 'Manuel'}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 );
