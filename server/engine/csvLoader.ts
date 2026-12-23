@@ -40,6 +40,7 @@ export interface RawRunner {
   livePlaceOdds?: number;
   livePlacePoolShare?: number;
   reductionKm?: number;
+  recordRedKm?: number;
   handicapValeur?: number;
   handicapWeightKg?: number;
   weightAllowanceKg?: number;

@@ -51,6 +51,14 @@ import {
   classifyTacticalRole,
   computeRaceReadability,
 } from './scenarioOptimizer.ts';
+import {
+  computeDisciplineHeneryPlaceProbs,
+  computeEnsembleAgreement,
+  extractNonLinearBasis,
+  FavouriteLongshotCalibrator,
+  OnlineInteractionBooster,
+  PlackettLuceTop3Ranker,
+} from './v3QuantModules.ts';
 
 export const DISCIPLINES: Discipline[] = ['ATTELE', 'MONTE', 'PLAT', 'OBSTACLE'];
 
@@ -92,10 +100,20 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   notifyNtfyEnabled: false,
   notifyNtfyTopic: '',
   prioritizeHighHitFormats: true,
+  focusTopModelHighHit: false,
   antiLateDriftFilter: false,
   targetRacesPerDay: 0,
   excludeForeignRaces: false,
   includeOfflinePmu: false,
+  enableEnsembleModel: true,
+  ensembleWeight: 0.22,
+  enablePariMutuelPoolModel: true,
+  enablePortfolioKelly: true,
+  maxRaceExposurePct: 0.07,
+  enableRegimeFilter: true,
+  enableClvCalibration: true,
+  excludeUnpredictableRaces: true,
+  dynamicBankrollCompounding: true,
 };
 
 interface DisciplineModel {
@@ -121,6 +139,8 @@ interface DisciplineModel {
   winCal: WalkForwardCalibrator;
   placeCal: WalkForwardCalibrator;
   placeSmallCal: WalkForwardCalibrator;
+  booster: OnlineInteractionBooster;
+  plRanker: PlackettLuceTop3Ranker;
   updates: number;
   updatesSmall: number;
 }
@@ -133,16 +153,16 @@ function createInitialModel(discipline: Discipline): DisciplineModel {
   winW[0] = 0.98;
   placeW[0] = 0.96;
 
-  // Drift & late smart-money steam
-  winW[1] = 0.14;
-  winW[2] = 0.20;
-  winW[3] = 0.16;
-  winW[4] = 0.10;
+  // Drift & late smart-money steam (damped priors to prevent overfitting historical CSV closing-odds steam bias)
+  winW[1] = 0.04;
+  winW[2] = 0.05;
+  winW[3] = 0.04;
+  winW[4] = 0.03;
 
-  placeW[1] = 0.10;
-  placeW[2] = 0.14;
-  placeW[3] = 0.11;
-  placeW[4] = 0.08;
+  placeW[1] = 0.03;
+  placeW[2] = 0.04;
+  placeW[3] = 0.03;
+  placeW[4] = 0.02;
 
   // Musique & DAI risk (higher penalty on place reliability in trot; damp redundant recent3 prior)
   winW[5] = 0.14;
@@ -179,10 +199,10 @@ function createInitialModel(discipline: Discipline): DisciplineModel {
   placeW[14] = 0.08;
   placeW[15] = 0.07;
 
-  // Interactions: Steam x Equipment & JxTxH x Chrono
-  winW[16] = 0.12;
+  // Interactions: Steam x Equipment (damped) & JxTxH x Chrono
+  winW[16] = 0.03;
   winW[17] = 0.08;
-  placeW[16] = 0.10;
+  placeW[16] = 0.03;
   placeW[17] = 0.07;
 
   // Fused live intelligence + class-vs-odds separation
@@ -224,6 +244,15 @@ function createInitialModel(discipline: Discipline): DisciplineModel {
   placeW[30] = 0.09;
   placeW[31] = discipline === 'ATTELE' || discipline === 'MONTE' ? 0.11 : 0.05;
 
+  // V3 Pro Turf upgrades: Place/Win pool flow anomaly, Elo field-strength edge, Tactical pace/traffic
+  winW[32] = 0.09;   // placeWinFlowAnomaly
+  winW[33] = 0.10;   // eloFieldStrengthEdge
+  winW[34] = 0.08;   // tacticalPaceEdge
+
+  placeW[32] = 0.22;
+  placeW[33] = 0.10;
+  placeW[34] = 0.07;
+
   const placeSmallW = [...placeW];
   placeSmallW[0] = 0.96;
   placeSmallW[27] = 0.15;
@@ -253,13 +282,46 @@ function createInitialModel(discipline: Discipline): DisciplineModel {
     fundWinVel: new Array<number>(NUM_FEATURES).fill(0),
     fundPlaceVel: new Array<number>(NUM_FEATURES).fill(0),
     fundPlaceBias: -0.9,
-    fundBlendWinW: 0.08,
-    fundBlendPlaceW: 0.10,
+    fundBlendWinW: 0.12,
+    fundBlendPlaceW: 0.14,
     winCal: new WalkForwardCalibrator(-5.5, 1.4),
     placeCal: new WalkForwardCalibrator(-4.0, 2.6),
     placeSmallCal: new WalkForwardCalibrator(-4.0, 2.6),
+    booster: new OnlineInteractionBooster(),
+    plRanker: new PlackettLuceTop3Ranker(discipline),
     updates: 0,
     updatesSmall: 0,
+  };
+}
+
+/**
+ * Prevents post-race closing SP look-ahead when evaluating/backtesting finished live PMU races (>= 2026-12-01).
+ * Uses strictly captured pre-departure odds (t5Odds / t30Odds) instead of final post-race SP or stale morning ref odds.
+ * Upcoming live races (!race.isFinished) always keep their live currentOdds & internetOdds untouched.
+ */
+function toHonestPreStartEvaluationRace(race: RawRace): RawRace {
+  if (!race.isFinished || race.raceDate < '2026-12-01') return race;
+  let needsAdjustment = false;
+  for (let i = 0; i < race.runners.length; i++) {
+    const r = race.runners[i];
+    const pre = r.t5Odds > 1.01 ? r.t5Odds : r.t30Odds > 1.01 ? r.t30Odds : r.currentOdds;
+    if (Math.abs(pre - r.currentOdds) > 0.005 || (r.internetOdds && Math.abs(r.internetOdds - pre) > 0.005)) {
+      needsAdjustment = true;
+      break;
+    }
+  }
+  if (!needsAdjustment) return race;
+  return {
+    ...race,
+    runners: race.runners.map((r) => {
+      const pre = r.t5Odds > 1.01 ? r.t5Odds : r.t30Odds > 1.01 ? r.t30Odds : r.currentOdds;
+      return {
+        ...r,
+        currentOdds: pre,
+        t5Odds: pre,
+        internetOdds: pre,
+      };
+    }),
   };
 }
 
@@ -305,6 +367,7 @@ export interface EvaluatedRaceSnapshot {
   race: RawRace;
   runnersPred: RunnerPrediction[];
   readabilityScore: number;
+  trackVariance?: { races: number; surpriseBrierSum: number; favTop3Hits: number; longshotWins: number } | null;
 }
 
 export interface EvaluatedDaySnapshot {
@@ -549,11 +612,25 @@ export function runWalkForwardEngine(
   let totalRawBrierPlaceSum = 0;
   let totalCalBrierPlaceSum = 0;
   let totalEvalRunners = 0;
+  let marketLogLossWinSum = 0;
+  let v3LogLossWinSum = 0;
+  let marketBrierWinSum = 0;
+  let agreementSum = 0;
+  let agreementCount = 0;
+  let portfolioKellyCappedRaces = 0;
+  let unpredictableRacesFiltered = 0;
+  let clvSum = 0;
+  let clvBeatSpCount = 0;
+  let clvCount = 0;
 
   const dailyReturns: number[] = [];
   let runningProfit = 0;
+  let compoundedBankroll = config.bankroll;
   let peakEquity = config.bankroll;
   let maxDrawdownPct = 0;
+  let currentDrawdownPct = 0;
+
+  const flCalibrator = new FavouriteLongshotCalibrator();
 
   const raceSummaries: RaceSummary[] = [];
   const raceDetailsById = new Map<number, RaceDetail>();
@@ -565,16 +642,36 @@ export function runWalkForwardEngine(
 
   // Helper to score a single race against current state & models
   const scoreRaceInternal = (
-    race: RawRace,
+    rawRaceInput: RawRace,
     fState: FeatureState,
     mMap: Record<Discipline, DisciplineModel>,
     activeCfg: EngineConfig = config,
     policyOverride?: AdaptiveBettingPolicy,
     dailyRiskGuard?: DailyRiskGuard,
+    currentDdPct = 0,
+    onPortfolioKellyCapped?: () => void,
+    effectiveBankroll?: number,
+    onUnpredictableFiltered?: () => void,
   ) => {
+    const race = toHonestPreStartEvaluationRace(rawRaceInput);
     const model = mMap[race.discipline];
+    const enablePoolModel = activeCfg.enablePariMutuelPoolModel !== false;
+    const enableEnsemble = activeCfg.enableEnsembleModel !== false;
+    const enableClvCal = activeCfg.enableClvCalibration !== false;
+    const ensWeight = Math.max(
+      0,
+      Math.min(
+        0.5,
+        typeof activeCfg.ensembleWeight === 'number' && Number.isFinite(activeCfg.ensembleWeight)
+          ? activeCfg.ensembleWeight
+          : 0.22,
+      ),
+    );
+
     const { featureVectors, marketWinProbs, signals, speedProxies } = extractRaceFeatures(race, fState);
-    const marketPlaceProbs = computeMarketPlaceProbs(marketWinProbs, race.runnersCount);
+    const marketPlaceProbs = enablePoolModel
+      ? computeDisciplineHeneryPlaceProbs(marketWinProbs, race.runnersCount, race.discipline)
+      : computeMarketPlaceProbs(marketWinProbs, race.runnersCount);
     const placeMarketLogits = marketPlaceProbs.map((p) => logit(clampProb(p)));
     const isSmallField = race.runnersCount <= 7;
     const kPlaces = isSmallField ? 2 : 3;
@@ -610,30 +707,67 @@ export function runWalkForwardEngine(
       Math.max(-1.6, Math.min(1.6, logit(clampProb(fp)) - placeMarketLogits[i])),
     );
 
-    const winLogits = featureVectors.map((x, i) => dot(model.winW, x) + model.fundBlendWinW * fundWinEdge[i]);
-    const rawWinProbs = softmax(winLogits);
+    const linearWinLogits = featureVectors.map((x, i) => dot(model.winW, x) + model.fundBlendWinW * fundWinEdge[i]);
+    const linearWinProbs = softmax(linearWinLogits);
 
-    const rawPlaceProbsUnnorm = featureVectors.map((x, i) =>
-      clampProb(
-        sigmoid(
-          activePlaceBias +
-            activePlaceW[0] * placeMarketLogits[i] +
-            dot(activePlaceW, x, 1) +
-            model.fundBlendPlaceW * fundPlaceEdge[i],
-        ),
-      ),
+    const linearPlaceLogits = featureVectors.map(
+      (x, i) =>
+        activePlaceBias +
+        activePlaceW[0] * placeMarketLogits[i] +
+        dot(activePlaceW, x, 1) +
+        model.fundBlendPlaceW * fundPlaceEdge[i],
     );
+    const linearPlaceUnnorm = linearPlaceLogits.map((z) => clampProb(sigmoid(z)));
+
+    // Stage 3 (V3 Pro Multi-Model Ensemble): Non-Linear Interaction Booster + Listwise Plackett-Luce Top-3 Ranker
+    const nonLinearBasis = featureVectors.map((x, i) =>
+      extractNonLinearBasis(x, race.discipline, race.runners[i].currentOdds, fundWinEdge[i]),
+    );
+    let winLogits = linearWinLogits;
+    let rawPlaceProbsUnnorm = linearPlaceUnnorm;
+    if (enableEnsemble && ensWeight > 0.001) {
+      const plWinProbs = model.plRanker.predictStrengthProbs(featureVectors);
+      const plPlaceProbs = computeDisciplineHeneryPlaceProbs(plWinProbs, race.runnersCount, race.discipline);
+      winLogits = linearWinLogits.map((lz, i) => {
+        const bWin = model.booster.scoreLogitDelta(nonLinearBasis[i], 'win');
+        const plDeltaWin = Math.max(-1.2, Math.min(1.2, Math.log(clampProb(plWinProbs[i]) / clampProb(linearWinProbs[i]))));
+        return lz + ensWeight * (0.55 * bWin + 0.65 * plDeltaWin);
+      });
+      rawPlaceProbsUnnorm = linearPlaceLogits.map((lz, i) => {
+        const bPlace = model.booster.scoreLogitDelta(nonLinearBasis[i], 'place');
+        const plDeltaPlace = Math.max(-1.2, Math.min(1.2, logit(clampProb(plPlaceProbs[i])) - logit(linearPlaceUnnorm[i])));
+        return clampProb(sigmoid(lz + ensWeight * (0.55 * bPlace + 0.65 * plDeltaPlace)));
+      });
+    }
+
+    const rawWinProbs = softmax(winLogits);
     const rawPlaceProbs = normalizeLogitShift(rawPlaceProbsUnnorm, kPlaces);
 
-    const calWinUnnorm = rawWinProbs.map((p, i) =>
+    const ensembleAgreements = race.runners.map((_, i) =>
+      computeEnsembleAgreement(fundWinProbs[i], linearWinProbs[i], rawWinProbs[i], marketWinProbs[i]),
+    );
+
+    const baseCalWinUnnorm = rawWinProbs.map((p, i) =>
       model.winCal.calibrate(p, race.runners[i].currentOdds, activeCfg.calibrationMode),
     );
-    const calWinProbs = normalizeLogitShift(calWinUnnorm, 1.0);
+    const baseCalWinProbs = normalizeLogitShift(baseCalWinUnnorm, 1.0);
+    const calWinUnnorm = baseCalWinProbs.map((p, i) =>
+      enableClvCal
+        ? flCalibrator.adjustProb(p, marketWinProbs[i], race.discipline, race.runners[i].currentOdds, 'win')
+        : p,
+    );
+    const calWinProbs = enableClvCal ? normalizeLogitShift(calWinUnnorm, 1.0) : baseCalWinProbs;
 
-    const calPlaceUnnorm = rawPlaceProbs.map((p, i) =>
+    const baseCalPlaceUnnorm = rawPlaceProbs.map((p, i) =>
       activePlaceCal.calibrate(p, race.runners[i].currentOdds, activeCfg.calibrationMode),
     );
-    const calPlaceProbs = normalizeLogitShift(calPlaceUnnorm, kPlaces);
+    const baseCalPlaceProbs = normalizeLogitShift(baseCalPlaceUnnorm, kPlaces);
+    const calPlaceUnnorm = baseCalPlaceProbs.map((p, i) =>
+      enableClvCal
+        ? flCalibrator.adjustProb(p, marketPlaceProbs[i], race.discipline, race.runners[i].currentOdds, 'place')
+        : p,
+    );
+    const calPlaceProbs = enableClvCal ? normalizeLogitShift(calPlaceUnnorm, kPlaces) : baseCalPlaceProbs;
 
     const simplePlacePoolEur = race.livePoolCombis?.simplePlaceTotalEur ?? 800;
     const poolBlendW = Math.min(0.82, Math.max(0.25, simplePlacePoolEur / 2500));
@@ -708,7 +842,10 @@ export function runWalkForwardEngine(
         fairWinOdds,
         fairPlaceOdds,
         valueRatio,
-        signals: signals[i],
+        signals: {
+          ...signals[i],
+          ensembleAgreement: ensembleAgreements[i],
+        },
       };
     });
 
@@ -734,6 +871,7 @@ export function runWalkForwardEngine(
     });
 
     const activePolicy = policyOverride ?? (!race.isFinished && liveAdaptivePolicy ? liveAdaptivePolicy : adaptivePolicy);
+    const trackVariance = fState.hippodromeVarianceStats.get(`${race.hippodrome}|${race.discipline}`) ?? null;
     const calTickets = buildMultiBetTickets(
       runnersPred,
       race.officialOrder,
@@ -752,6 +890,11 @@ export function runWalkForwardEngine(
         allocation: race.allocation,
         reunionNum: race.reunionNum,
         dailyRiskGuard,
+        currentDrawdownPct: currentDdPct,
+        onPortfolioKellyCapped,
+        effectiveBankroll: effectiveBankroll ?? activeCfg.bankroll,
+        trackVariance,
+        onUnpredictableFiltered,
       },
     );
 
@@ -778,6 +921,8 @@ export function runWalkForwardEngine(
 
     return {
       featureVectors,
+      nonLinearBasis,
+      marketWinProbs,
       placeMarketLogits,
       speedProxies,
       fundWinProbs,
@@ -786,6 +931,8 @@ export function runWalkForwardEngine(
       fundPlaceEdge,
       rawWinProbs,
       rawPlaceProbs,
+      baseCalWinProbs,
+      baseCalPlaceProbs,
       calWinProbs,
       calPlaceProbs,
       runnersPred,
@@ -826,6 +973,7 @@ export function runWalkForwardEngine(
     const dayGradUpdates: Array<{
       race: RawRace;
       feats: number[][];
+      nonLinearBasis: number[][];
       placeMarketLogits: number[];
       fundWin: number[];
       fundPlace: number[];
@@ -833,20 +981,49 @@ export function runWalkForwardEngine(
       fundPlaceEdge: number[];
       rawWin: number[];
       rawPlace: number[];
+      baseCalWin: number[];
+      baseCalPlace: number[];
       calWin: number[];
       calPlace: number[];
       speedProxies: number[];
       runnersPred: RunnerPrediction[];
       readabilityScore: number;
+      trackVariance: { races: number; surpriseBrierSum: number; favTop3Hits: number; longshotWins: number } | null;
     }> = [];
 
     let dayNetProfit = 0;
     const dayRiskGuard = new DailyRiskGuard();
+    const dayEffectiveBankroll =
+      config.dynamicBankrollCompounding !== false
+        ? Math.max(config.bankroll * 0.50, Math.min(config.bankroll * 2.5, compoundedBankroll))
+        : config.bankroll;
 
     for (const race of dayRaces) {
-      const scored = scoreRaceInternal(race, featureState, models, config, undefined, dayRiskGuard);
+      const raceTrackVariance = featureState.hippodromeVarianceStats.get(`${race.hippodrome}|${race.discipline}`) ?? null;
+      const scored = scoreRaceInternal(
+        race,
+        featureState,
+        models,
+        config,
+        undefined,
+        dayRiskGuard,
+        currentDrawdownPct,
+        isOutOfSampleActive
+          ? () => {
+              portfolioKellyCappedRaces++;
+            }
+          : undefined,
+        dayEffectiveBankroll,
+        isOutOfSampleActive
+          ? () => {
+              unpredictableRacesFiltered++;
+            }
+          : undefined,
+      );
       const {
         featureVectors,
+        nonLinearBasis,
+        marketWinProbs,
         placeMarketLogits,
         speedProxies,
         fundWinProbs,
@@ -855,6 +1032,8 @@ export function runWalkForwardEngine(
         fundPlaceEdge,
         rawWinProbs,
         rawPlaceProbs,
+        baseCalWinProbs,
+        baseCalPlaceProbs,
         calWinProbs,
         calPlaceProbs,
         runnersPred,
@@ -946,6 +1125,11 @@ export function runWalkForwardEngine(
             yWin * Math.log(clampProb(calWinProbs[i])) +
             (1 - yWin) * Math.log(clampProb(1 - calWinProbs[i]))
           );
+          const mktLL = -(
+            yWin * Math.log(clampProb(marketWinProbs[i])) +
+            (1 - yWin) * Math.log(clampProb(1 - marketWinProbs[i]))
+          );
+          const mktBW = (marketWinProbs[i] - yWin) ** 2;
 
           dAgg.rawBrierWinSum += rbW;
           dAgg.calBrierWinSum += cbW;
@@ -958,6 +1142,11 @@ export function runWalkForwardEngine(
           totalCalBrierWinSum += cbW;
           totalRawBrierPlaceSum += rbP;
           totalCalBrierPlaceSum += cbP;
+          marketLogLossWinSum += mktLL;
+          v3LogLossWinSum += calLL;
+          marketBrierWinSum += mktBW;
+          agreementSum += r.signals.ensembleAgreement ?? 70;
+          agreementCount++;
           totalEvalRunners++;
 
           const br = getOddsBracket(r.currentOdds);
@@ -1042,6 +1231,28 @@ export function runWalkForwardEngine(
               bAgg.calStake += t.recommendedStake;
               bAgg.calReturn += t.payoutReturn;
               bAgg.betsCount++;
+
+              // Closing Line Value (CLV): compare pre-departure bet odds vs official closing SP
+              const rawRunner = race.runners.find((x) => x.numPmu === t.selection[0]);
+              if (rawRunner) {
+                const closingSp = rawRunner.currentOdds;
+                const preStartOdds =
+                  race.raceDate >= '2026-12-01'
+                    ? rawRunner.t5Odds > 1.01
+                      ? rawRunner.t5Odds
+                      : rawRunner.t30Odds > 1.01
+                        ? rawRunner.t30Odds
+                        : 0
+                    : rawRunner.morningOdds > 1.01
+                      ? rawRunner.morningOdds
+                      : 0;
+                if (preStartOdds > 1.05 && closingSp > 1.05 && Math.abs(preStartOdds - closingSp) > 0.01) {
+                  const clvPct = Math.max(-60, Math.min(80, (preStartOdds / closingSp - 1) * 100));
+                  clvSum += clvPct;
+                  if (preStartOdds > closingSp) clvBeatSpCount++;
+                  clvCount++;
+                }
+              }
             }
           }
         }
@@ -1119,6 +1330,7 @@ export function runWalkForwardEngine(
       dayGradUpdates.push({
         race,
         feats: featureVectors,
+        nonLinearBasis,
         placeMarketLogits,
         fundWin: fundWinProbs,
         fundPlace: fundPlaceProbs,
@@ -1126,11 +1338,14 @@ export function runWalkForwardEngine(
         fundPlaceEdge,
         rawWin: rawWinProbs,
         rawPlace: rawPlaceProbs,
+        baseCalWin: baseCalWinProbs,
+        baseCalPlace: baseCalPlaceProbs,
         calWin: calWinProbs,
         calPlace: calPlaceProbs,
         speedProxies,
         runnersPred,
         readabilityScore,
+        trackVariance: raceTrackVariance ? { ...raceTrackVariance } : null,
       });
     }
 
@@ -1140,6 +1355,7 @@ export function runWalkForwardEngine(
         race: item.race,
         runnersPred: item.runnersPred,
         readabilityScore: item.readabilityScore,
+        trackVariance: item.trackVariance,
       }));
     if (finishedSnapshots.length > 0) {
       evaluatedDays.push({
@@ -1151,11 +1367,13 @@ export function runWalkForwardEngine(
 
     if (isOutOfSampleActive && dayNetProfit !== 0) {
       runningProfit += dayNetProfit;
+      compoundedBankroll = Math.max(50, compoundedBankroll + dayNetProfit);
       const equity = config.bankroll + runningProfit;
       if (equity > peakEquity) peakEquity = equity;
       const dd = peakEquity > 0 ? ((peakEquity - equity) / peakEquity) * 100 : 0;
+      currentDrawdownPct = dd;
       if (dd > maxDrawdownPct) maxDrawdownPct = dd;
-      dailyReturns.push(dayNetProfit / config.bankroll);
+      dailyReturns.push(dayNetProfit / Math.max(50, dayEffectiveBankroll));
     }
 
     // STRICT WALK-FORWARD UPDATE AFTER DAY J COMPLETES (Momentum + Market-Prior L2 + Adaptive ROI Feedback)
@@ -1163,12 +1381,15 @@ export function runWalkForwardEngine(
     const beta = 0.65;
     const WIN_MARKET_PRIOR = 1.00;
     const PLACE_MARKET_PRIOR = 0.96;
-    const SPARSE_PROTECTED_FEATURES = new Set([11, 12, 13, 18, 19, 20, 22, 24, 25, 26, 28, 29, 30]);
+    const SPARSE_PROTECTED_FEATURES = new Set([11, 12, 13, 18, 19, 20, 22, 24, 25, 26, 28, 29, 30, 32]);
     const COLLINEAR_DAMPED_FEATURES = new Set([6, 8, 21, 23]);
+    // Steam/drift features exhibit a +36 sigma closing-odds bias in historical CSV; clamp tightly so fundamentals lead
+    const STEAM_BIASED_FEATURES = new Set([1, 2, 3, 4, 16]);
     for (const item of dayGradUpdates) {
       const {
         race,
         feats,
+        nonLinearBasis,
         placeMarketLogits,
         fundWin,
         fundPlace,
@@ -1176,6 +1397,8 @@ export function runWalkForwardEngine(
         fundPlaceEdge,
         rawWin,
         rawPlace,
+        baseCalWin,
+        baseCalPlace,
         calWin,
         calPlace,
         speedProxies,
@@ -1213,10 +1436,17 @@ export function runWalkForwardEngine(
       let gradFundBlendWin = 0;
       let gradFundBlendPlace = 0;
 
+      const yWinArr = new Array<number>(race.runners.length);
+      const yPlaceArr = new Array<number>(race.runners.length);
+      const runnerNums = new Array<number>(race.runners.length);
+
       for (let i = 0; i < race.runners.length; i++) {
         const r = race.runners[i];
         const yWin = r.numPmu === winnerNum ? 1 : 0;
         const yPlace = placeSet.has(r.numPmu) ? 1 : 0;
+        yWinArr[i] = yWin;
+        yPlaceArr[i] = yPlace;
+        runnerNums[i] = r.numPmu;
 
         const errWin = rawWin[i] - yWin;
         const errPlace = rawPlace[i] - yPlace;
@@ -1242,6 +1472,8 @@ export function runWalkForwardEngine(
 
         model.winCal.observe(rawWin[i], yWin, r.currentOdds);
         targetPlaceCal.observe(rawPlace[i], yPlace, r.currentOdds);
+        flCalibrator.observe(baseCalWin[i], yWin, race.discipline, r.currentOdds, 'win');
+        flCalibrator.observe(baseCalPlace[i], yPlace, race.discipline, r.currentOdds, 'place');
       }
 
       const invN = 1 / Math.max(1, race.runners.length);
@@ -1254,9 +1486,11 @@ export function runWalkForwardEngine(
         const auxL2 =
           k === 0
             ? l2
-            : COLLINEAR_DAMPED_FEATURES.has(k)
-              ? l2 * 2.4
-              : l2 * 1.35;
+            : STEAM_BIASED_FEATURES.has(k)
+              ? l2 * 5.0
+              : COLLINEAR_DAMPED_FEATURES.has(k)
+                ? l2 * 2.4
+                : l2 * 1.35;
         const gW = gradWin[k] * winFieldScale + auxL2 * (k === 0 ? model.winW[k] - WIN_MARKET_PRIOR : model.winW[k]);
         const gP = gradPlace[k] * invN * 4.5 + auxL2 * (k === 0 ? targetPlaceW[k] - PLACE_MARKET_PRIOR : targetPlaceW[k]);
 
@@ -1276,7 +1510,7 @@ export function runWalkForwardEngine(
           model.winW[k] = Math.min(1.25, Math.max(0.75, model.winW[k]));
           targetPlaceW[k] = Math.min(1.25, Math.max(0.78, targetPlaceW[k]));
         } else {
-          const cap = COLLINEAR_DAMPED_FEATURES.has(k) ? 0.45 : 1.0;
+          const cap = STEAM_BIASED_FEATURES.has(k) ? 0.14 : COLLINEAR_DAMPED_FEATURES.has(k) ? 0.45 : 1.0;
           model.winW[k] = Math.min(cap, Math.max(-cap, model.winW[k]));
           targetPlaceW[k] = Math.min(cap, Math.max(-cap, targetPlaceW[k]));
         }
@@ -1295,12 +1529,12 @@ export function runWalkForwardEngine(
       }
       model.fundPlaceBias = Math.min(0.4, Math.max(-2.2, model.fundPlaceBias - stepPlace * gradFundPlaceBias * invN));
       model.fundBlendWinW = Math.min(
-        0.28,
-        Math.max(0.0, model.fundBlendWinW - stepWin * 0.35 * (gradFundBlendWin * winFieldScale + l2 * 2.5 * (model.fundBlendWinW - 0.06))),
+        0.36,
+        Math.max(0.02, model.fundBlendWinW - stepWin * 0.35 * (gradFundBlendWin * winFieldScale + l2 * 2.0 * (model.fundBlendWinW - 0.12))),
       );
       model.fundBlendPlaceW = Math.min(
-        0.30,
-        Math.max(0.0, model.fundBlendPlaceW - stepPlace * 0.35 * (gradFundBlendPlace * invN * 3.5 + l2 * 2.5 * (model.fundBlendPlaceW - 0.08))),
+        0.38,
+        Math.max(0.03, model.fundBlendPlaceW - stepPlace * 0.35 * (gradFundBlendPlace * invN * 3.5 + l2 * 2.0 * (model.fundBlendPlaceW - 0.14))),
       );
 
       if (isSmallField) {
@@ -1310,6 +1544,10 @@ export function runWalkForwardEngine(
         model.placeBias = Math.min(0.35, Math.max(-0.45, model.placeBias - stepPlace * gradPlaceBias * invN));
       }
       model.updates++;
+
+      // V3 Pro online sub-model updates (strictly after Day J completes)
+      model.booster.updateRace(nonLinearBasis, rawWin, rawPlace, yWinArr, yPlaceArr, config.learningRate, l2);
+      model.plRanker.updateFromOfficialOrder(feats, runnerNums, race.officialOrder, config.learningRate, l2);
 
       // Closed-loop walk-forward ROI learning: observe candidate calibrated ticket outcomes strictly after Day J completes
       const shadowCandidates = buildMultiBetTickets(
@@ -1341,6 +1579,7 @@ export function runWalkForwardEngine(
 
     // Daily PAVA isotonic recalibration + 90-day seasonal recency half-life + policy decay after every completed race day
     adaptivePolicy.decayDay(0.996);
+    flCalibrator.decayDay(0.997);
     const nextDayStr = dayIdx + 1 < sortedDays.length ? sortedDays[dayIdx + 1] : null;
     let daysDelta = 1;
     if (nextDayStr) {
@@ -1396,12 +1635,28 @@ export function runWalkForwardEngine(
   const v2CalRoiPct = v2CalStakeTotal > 0 ? ((v2CalReturnTotal - v2CalStakeTotal) / v2CalStakeTotal) * 100 : 0;
 
   let sharpeRatio = 0;
+  let tStatRoi = 0;
   if (dailyReturns.length > 5) {
     const meanR = dailyReturns.reduce((s, v) => s + v, 0) / dailyReturns.length;
     const varR = dailyReturns.reduce((s, v) => s + (v - meanR) ** 2, 0) / dailyReturns.length;
     const stdR = Math.sqrt(Math.max(1e-8, varR));
     sharpeRatio = (meanR / stdR) * Math.sqrt(252);
+    tStatRoi = (meanR / stdR) * Math.sqrt(dailyReturns.length);
   }
+  const marketLogLossWin = totalEvalRunners > 0 ? marketLogLossWinSum / totalEvalRunners : 0;
+  const v3LogLossWin = totalEvalRunners > 0 ? v3LogLossWinSum / totalEvalRunners : 0;
+  const logLossGainPct = marketLogLossWin > 0 ? ((marketLogLossWin - v3LogLossWin) / marketLogLossWin) * 100 : 0;
+  const marketBrierWin = totalEvalRunners > 0 ? marketBrierWinSum / totalEvalRunners : 0;
+  const brierVsMarketGainPct = marketBrierWin > 0 ? ((marketBrierWin - v2CalBrierWin) / marketBrierWin) * 100 : 0;
+  const avgEnsembleAgreementPct = agreementCount > 0 ? agreementSum / agreementCount : 70;
+  const avgClvPct = clvCount > 0 ? clvSum / clvCount : 0;
+  const beatSpRatePct = clvCount > 0 ? (clvBeatSpCount / clvCount) * 100 : 0;
+  const activeBlocksCount =
+    (config.enableEnsembleModel !== false ? 1 : 0) +
+    (config.enablePariMutuelPoolModel !== false ? 1 : 0) +
+    (config.enablePortfolioKelly !== false ? 1 : 0) +
+    (config.enableRegimeFilter !== false ? 1 : 0) +
+    (config.enableClvCalibration !== false ? 1 : 0);
 
   const byDiscipline: DisciplineAuditRow[] = DISCIPLINES.map((d) => {
     const a = discAgg.get(d)!;
@@ -1839,6 +2094,24 @@ export function runWalkForwardEngine(
     recentFreezeAudit,
     reliabilityWin,
     reliabilityPlace,
+    v3QuantHealth: {
+      engineVersion: 'V3_PRO',
+      marketLogLossWin: Number(marketLogLossWin.toFixed(5)),
+      v3LogLossWin: Number(v3LogLossWin.toFixed(5)),
+      logLossGainPct: Number(logLossGainPct.toFixed(2)),
+      marketBrierWin: Number(marketBrierWin.toFixed(5)),
+      v3BrierWin: Number(v2CalBrierWin.toFixed(5)),
+      brierVsMarketGainPct: Number(brierVsMarketGainPct.toFixed(2)),
+      tStatRoi: Number(tStatRoi.toFixed(2)),
+      avgEnsembleAgreementPct: Number(avgEnsembleAgreementPct.toFixed(1)),
+      portfolioKellyCappedRaces,
+      activeBlocksCount,
+      avgClvPct: Number(avgClvPct.toFixed(2)),
+      beatSpRatePct: Number(beatSpRatePct.toFixed(1)),
+      clvSampleSize: clvCount,
+      unpredictableRacesFiltered,
+      compoundedFinalBankroll: Number(compoundedBankroll.toFixed(1)),
+    },
   };
 
   const rescoreTodayWithConfig = (nextConfig: EngineConfig, activeTodayDate?: string): number => {
@@ -1975,8 +2248,10 @@ function replayConfigOnEvaluatedDays(
   let playedRacesCount = 0;
   let evaluatedRacesCount = 0;
   let runningProfit = 0;
+  let replayBankroll = evalCfg.bankroll;
   let peakEquity = evalCfg.bankroll;
   let maxDrawdownPct = 0;
+  let currentDd = 0;
   const dailyReturns: number[] = [];
 
   for (let dIdx = 0; dIdx < evaluatedDays.length; dIdx++) {
@@ -1984,6 +2259,10 @@ function replayConfigOnEvaluatedDays(
     const day = evaluatedDays[dIdx];
     let dayProfit = 0;
     const dayRiskGuard = new DailyRiskGuard();
+    const dayEffectiveBk =
+      evalCfg.dynamicBankrollCompounding !== false
+        ? Math.max(evalCfg.bankroll * 0.50, Math.min(evalCfg.bankroll * 2.5, replayBankroll))
+        : evalCfg.bankroll;
     const dayShadowObs: Array<{
       discipline: Discipline;
       format: BetFormat;
@@ -1993,7 +2272,7 @@ function replayConfigOnEvaluatedDays(
     }> = [];
 
     for (const snap of day.races) {
-      const { race, runnersPred, readabilityScore } = snap;
+      const { race, runnersPred, readabilityScore, trackVariance } = snap;
       const tickets = buildMultiBetTickets(
         runnersPred,
         race.officialOrder,
@@ -2012,6 +2291,9 @@ function replayConfigOnEvaluatedDays(
           allocation: race.allocation,
           reunionNum: race.reunionNum,
           dailyRiskGuard: dayRiskGuard,
+          currentDrawdownPct: currentDd,
+          effectiveBankroll: dayEffectiveBk,
+          trackVariance: trackVariance ?? null,
         },
       );
 
@@ -2044,11 +2326,13 @@ function replayConfigOnEvaluatedDays(
 
     if (day.isOutOfSampleActive && dayProfit !== 0) {
       runningProfit += dayProfit;
+      replayBankroll = Math.max(50, replayBankroll + dayProfit);
       const equity = evalCfg.bankroll + runningProfit;
       if (equity > peakEquity) peakEquity = equity;
       const dd = peakEquity > 0 ? ((peakEquity - equity) / peakEquity) * 100 : 0;
+      currentDd = dd;
       if (dd > maxDrawdownPct) maxDrawdownPct = dd;
-      dailyReturns.push(dayProfit / evalCfg.bankroll);
+      dailyReturns.push(dayProfit / Math.max(50, dayEffectiveBk));
     }
 
     for (const obs of dayShadowObs) {
@@ -2391,8 +2675,10 @@ async function replayConfigOnEvaluatedDaysAsync(
   let playedRacesCount = 0;
   let evaluatedRacesCount = 0;
   let runningProfit = 0;
+  let replayBankroll = evalCfg.bankroll;
   let peakEquity = evalCfg.bankroll;
   let maxDrawdownPct = 0;
+  let currentDd = 0;
   const dailyReturns: number[] = [];
   let processedDays = 0;
 
@@ -2401,6 +2687,10 @@ async function replayConfigOnEvaluatedDaysAsync(
     const day = evaluatedDays[dIdx];
     let dayProfit = 0;
     const dayRiskGuard = new DailyRiskGuard();
+    const dayEffectiveBk =
+      evalCfg.dynamicBankrollCompounding !== false
+        ? Math.max(evalCfg.bankroll * 0.50, Math.min(evalCfg.bankroll * 2.5, replayBankroll))
+        : evalCfg.bankroll;
     const dayShadowObs: Array<{
       discipline: Discipline;
       format: BetFormat;
@@ -2410,7 +2700,7 @@ async function replayConfigOnEvaluatedDaysAsync(
     }> = [];
 
     for (const snap of day.races) {
-      const { race, runnersPred, readabilityScore } = snap;
+      const { race, runnersPred, readabilityScore, trackVariance } = snap;
       const tickets = buildMultiBetTickets(
         runnersPred,
         race.officialOrder,
@@ -2429,6 +2719,9 @@ async function replayConfigOnEvaluatedDaysAsync(
           allocation: race.allocation,
           reunionNum: race.reunionNum,
           dailyRiskGuard: dayRiskGuard,
+          currentDrawdownPct: currentDd,
+          effectiveBankroll: dayEffectiveBk,
+          trackVariance: trackVariance ?? null,
         },
       );
 
@@ -2461,11 +2754,13 @@ async function replayConfigOnEvaluatedDaysAsync(
 
     if (day.isOutOfSampleActive && dayProfit !== 0) {
       runningProfit += dayProfit;
+      replayBankroll = Math.max(50, replayBankroll + dayProfit);
       const equity = evalCfg.bankroll + runningProfit;
       if (equity > peakEquity) peakEquity = equity;
       const dd = peakEquity > 0 ? ((peakEquity - equity) / peakEquity) * 100 : 0;
+      currentDd = dd;
       if (dd > maxDrawdownPct) maxDrawdownPct = dd;
-      dailyReturns.push(dayProfit / evalCfg.bankroll);
+      dailyReturns.push(dayProfit / Math.max(50, dayEffectiveBk));
     }
 
     for (const obs of dayShadowObs) {

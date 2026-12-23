@@ -92,7 +92,29 @@
         "notifyNtfyEnabled": { "type": "boolean" },
         "notifyNtfyTopic": { "type": "string", "maxLength": 64 },
         "prioritizeHighHitFormats": { "type": "boolean" },
+        "focusTopModelHighHit": { "type": "boolean" },
         "antiLateDriftFilter": { "type": "boolean" },
+        "targetRacesPerDay": {
+          "type": "number",
+          "description": "Cible de courses jouées par jour (0 = OFF, 1..30)."
+        },
+        "excludeForeignRaces": { "type": "boolean" },
+        "includeOfflinePmu": { "type": "boolean" },
+        "enableEnsembleModel": { "type": "boolean" },
+        "ensembleWeight": {
+          "type": "number",
+          "description": "Poids du modèle Ensembliste + Plackett-Luce (0.0 à 0.5)."
+        },
+        "enablePariMutuelPoolModel": { "type": "boolean" },
+        "enablePortfolioKelly": { "type": "boolean" },
+        "maxRaceExposurePct": {
+          "type": "number",
+          "description": "Exposition maximale par course en fraction de bankroll (0.02 à 0.15)."
+        },
+        "enableRegimeFilter": { "type": "boolean" },
+        "enableClvCalibration": { "type": "boolean" },
+        "excludeUnpredictableRaces": { "type": "boolean" },
+        "dynamicBankrollCompounding": { "type": "boolean" },
         "configSavedAt": {
           "type": "string",
           "maxLength": 40

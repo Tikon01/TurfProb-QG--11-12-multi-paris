@@ -58,10 +58,21 @@ export interface EngineConfig {
   notifyNtfyEnabled?: boolean;
   notifyNtfyTopic?: string;
   prioritizeHighHitFormats?: boolean;
+  focusTopModelHighHit?: boolean; // Priorité Simple Placé & signal n°1 du modèle contre favori marché (défaut: false)
   antiLateDriftFilter?: boolean;
   targetRacesPerDay?: number; // 0 = OFF, 1..30 = cible de courses jouées / journée PMU
   excludeForeignRaces?: boolean; // Filtrer les courses hors France (FRA uniquement)
   includeOfflinePmu?: boolean; // false = e-PMU Internet seul (défaut), true = e-PMU Internet + PMU Point de vente
+  // V3 Pro Quantitative Engine Blocks (all configurable in Walk-Forward Lab)
+  enableEnsembleModel?: boolean; // Bloc 1 : GBDT résiduel non-linéaire + Plackett-Luce Top-3
+  ensembleWeight?: number; // Poids du module Ensembliste / Plackett-Luce (0..0.50, défaut 0.22)
+  enablePariMutuelPoolModel?: boolean; // Bloc 2 : Henery/Stern par discipline + protection glissement de cote
+  enablePortfolioKelly?: boolean; // Bloc 3 : Kelly Conjoint anti-corrélation intra-course + Drawdown-Aware
+  maxRaceExposurePct?: number; // Exposition max cumulée / course (0.02..0.15, défaut 0.05)
+  enableRegimeFilter?: boolean; // Bloc 4 : Score de convergence multi-modèles & qualité d'edge
+  enableClvCalibration?: boolean; // Bloc 5 : Calibration dynamique Favourite-Longshot + métriques LogLoss/T-Stat
+  excludeUnpredictableRaces?: boolean; // Auto-élagage Pro : écarte 2 ans / inédits, hippodromes à forte variance et courses à gros prélèvement sans écart de cote (défaut: true)
+  dynamicBankrollCompounding?: boolean; // Capitalisation dynamique : recalcule Kelly sur la bankroll vivante (défaut: true)
 }
 
 export type TacticalRole =
@@ -100,6 +111,10 @@ export interface RunnerSignals {
   daysSinceLastRace?: number;  // Days since last recorded race in chronological window
   cordeGoingScore?: number;    // Historical Empirical-Bayes horse/trainer corde x going affinity
   livePlaceOdds?: number;      // Real PMU live pool Simple Placé odds estimate when available
+  ensembleAgreement?: number;  // 0..100 convergence entre Stage-1 Fondamental, Stage-2 Linéaire et Stage-3 V3 Pro
+  placeWinFlowAnomaly?: number; // Anomalie de flux Simple Placé vs Simple Gagnant (smart money syndicats PMU)
+  eloRating?: number;          // Rating Elo dynamique de force d'opposition du cheval
+  tacticalPaceEdge?: number;   // Avantage tactique estimé du train de course (lone speed vs meltdown / trafic)
 }
 
 export interface RunnerPrediction {
@@ -534,6 +549,26 @@ export interface TrackRecordSummary {
   recentFreezeAudit: FreezeAuditEntry[];
   reliabilityWin: Array<{ bin: string; rawPred: number; calPred: number; actual: number; count: number }>;
   reliabilityPlace: Array<{ bin: string; rawPred: number; calPred: number; actual: number; count: number }>;
+  v3QuantHealth?: V3QuantHealthMetrics;
+}
+
+export interface V3QuantHealthMetrics {
+  engineVersion: 'V3_PRO';
+  marketLogLossWin: number;
+  v3LogLossWin: number;
+  logLossGainPct: number;
+  marketBrierWin: number;
+  v3BrierWin: number;
+  brierVsMarketGainPct: number;
+  tStatRoi: number;
+  avgEnsembleAgreementPct: number;
+  portfolioKellyCappedRaces: number;
+  activeBlocksCount: number;
+  avgClvPct?: number;
+  beatSpRatePct?: number;
+  clvSampleSize?: number;
+  unpredictableRacesFiltered?: number;
+  compoundedFinalBankroll?: number;
 }
 
 export interface SimulationBet {
@@ -596,3 +631,91 @@ export interface SimulationEquityPoint {
   isRecommended?: boolean;
   status?: 'WON' | 'LOST';
 }
+
+export interface PreStartTruthRecentEntry {
+  raceKey: string;
+  raceDate: string;
+  hippodrome: string;
+  country: string;
+  discipline: Discipline;
+  allocation: number;
+  runnersCount: number;
+  startTime: string;
+  hasT5: boolean;
+  hasT1: boolean;
+  isSettled: boolean;
+  hasRealPayouts: boolean;
+  officialOrder: number[];
+  ticketsCount: number;
+  wonTicketsCount: number;
+  stake: number;
+  returnAmount: number;
+  netProfit: number;
+  top1ModelNum: number | null;
+  top1ModelName: string | null;
+  top1ModelWon: boolean | null;
+  top1ModelPlaced: boolean | null;
+  top1MarketNum: number | null;
+}
+
+export interface PreStartTruthSummaryResponse {
+  totalArchivedRaces: number;
+  settledRacesCount: number;
+  withT5Count: number;
+  withT1Count: number;
+  withRealPayoutsCount: number;
+  minDate: string | null;
+  maxDate: string | null;
+  performance: {
+    ticketsCount: number;
+    wonTicketsCount: number;
+    hitRatePct: number;
+    totalStake: number;
+    totalReturn: number;
+    netProfit: number;
+    roiPct: number;
+    top1ModelWinPct: number | null;
+    top1ModelPlacePct: number | null;
+    top1MarketWinPct: number | null;
+    top1MarketPlacePct: number | null;
+  };
+  recentEntries: PreStartTruthRecentEntry[];
+}
+
+export interface StrategyWindowMetrics {
+  betsCount: number;
+  wonCount: number;
+  hitRatePct: number;
+  totalStake: number;
+  totalReturn: number;
+  netProfit: number;
+  roiPct: number;
+  racesPerDay: number;
+  sharpeRatio?: number;
+  maxDrawdownPct?: number;
+}
+
+export interface StrategyComparisonSide {
+  key: 'standard' | 'focusTopModelHighHit';
+  label: string;
+  global: StrategyWindowMetrics;
+  recent30d: StrategyWindowMetrics;
+  topFormats: Array<{
+    format: BetFormat;
+    label: string;
+    betsCount: number;
+    hitRatePct: number;
+    roiPct: number;
+    netProfit: number;
+  }>;
+}
+
+export interface StrategyComparisonResponse {
+  activeStrategy: 'standard' | 'focusTopModelHighHit';
+  recentWindowLabel: string;
+  recentDaysCount: number;
+  computeTimeMs: number;
+  standard: StrategyComparisonSide;
+  focusTopModelHighHit: StrategyComparisonSide;
+}
+

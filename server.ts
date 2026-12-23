@@ -11,13 +11,14 @@ import type {
   CalibrationLogEntry,
   Discipline,
   EngineConfig,
+  PmuPool,
   RaceDetail,
   SimulationBet,
   SimulationEquityPoint,
   SimulationWallet,
   WalkForwardOptimizationResult,
 } from './src/types/turf.ts';
-import { loadHistoricalDataset, type LoadedDataset } from './server/engine/csvLoader.ts';
+import { loadHistoricalDataset, type LoadedDataset, type RawRace, type RawRaceRealPayouts } from './server/engine/csvLoader.ts';
 import {
   getParisTodayDate,
   mergeCachedPmuRacesIntoDataset,
@@ -77,22 +78,240 @@ const WEB_PUSH_PATH = path.join(DATA_DIR, 'web-push.json');
 const TELEGRAM_CONFIG_PATH = path.join(DATA_DIR, 'telegram-config.json');
 const CRON_SECRET_PATH = path.join(DATA_DIR, 'cron-secret.json');
 const PRESTART_SNAPSHOTS_PATH = path.join(DATA_DIR, 'prestart-snapshots.json');
+const PRESTART_TRUTH_ARCHIVE_PATH = path.join(DATA_DIR, 'prestart-truth-archive.json');
+
+interface PreStartTruthCheckpoint {
+  capturedAt: string;
+  secondsToStart: number;
+  runners: Array<{
+    numPmu: number;
+    horseName: string;
+    currentOdds: number;
+    internetOdds?: number;
+    livePlaceOdds?: number;
+    winProb: number;
+    placeProb: number;
+    estPlaceOdds: number;
+    winEv: number;
+    placeEv: number;
+    consensus?: number;
+  }>;
+  tickets: Array<{
+    format: BetFormat;
+    selection: number[];
+    estOdds: number;
+    ev: number;
+    modelProb: number;
+    recommendedStake: number;
+    recommendedPool?: PmuPool;
+  }>;
+}
+
+interface PreStartTruthEntry {
+  raceKey: string;
+  raceDate: string;
+  hippodrome: string;
+  country: string;
+  discipline: Discipline;
+  allocation: number;
+  runnersCount: number;
+  startTime: string;
+  t5?: PreStartTruthCheckpoint;
+  t1?: PreStartTruthCheckpoint;
+  latestPreStart?: PreStartTruthCheckpoint;
+  officialOrder?: number[];
+  realPayouts?: RawRaceRealPayouts;
+  settledAt?: string;
+}
 
 const preStartSnapshots = new Map<string, RaceDetail>();
 let preStartSnapshotsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+const preStartTruthArchive = new Map<string, PreStartTruthEntry>();
+let preStartTruthSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
 function normalizePreStartRaceKey(raceKey: string): string {
   return raceKey.trim().toUpperCase();
 }
 
+function loadPreStartTruthArchive(): void {
+  try {
+    if (!fs.existsSync(PRESTART_TRUTH_ARCHIVE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(PRESTART_TRUTH_ARCHIVE_PATH, 'utf8')) as {
+      entries?: Record<string, PreStartTruthEntry>;
+    };
+    const rows = raw?.entries && typeof raw.entries === 'object' ? Object.entries(raw.entries) : [];
+    const cutoffDate = new Date(Date.now() - 365 * 86_400_000).toISOString().slice(0, 10);
+    preStartTruthArchive.clear();
+    for (const [k, entry] of rows) {
+      if (!entry || typeof entry !== 'object' || typeof entry.raceDate !== 'string') continue;
+      if (entry.raceDate < cutoffDate) continue;
+      preStartTruthArchive.set(normalizePreStartRaceKey(k), entry);
+    }
+  } catch (err) {
+    console.error('[TurfProb RV] Failed to load pre-start truth archive:', err);
+  }
+}
+
+function flushPreStartTruthArchiveToDisk(): void {
+  if (preStartTruthSaveTimer) {
+    clearTimeout(preStartTruthSaveTimer);
+    preStartTruthSaveTimer = null;
+  }
+  try {
+    const cutoffDate = new Date(Date.now() - 365 * 86_400_000).toISOString().slice(0, 10);
+    const out: Record<string, PreStartTruthEntry> = {};
+    for (const [key, entry] of preStartTruthArchive.entries()) {
+      if (typeof entry.raceDate === 'string' && entry.raceDate < cutoffDate) {
+        preStartTruthArchive.delete(key);
+        continue;
+      }
+      out[key] = entry;
+    }
+    writeJsonAtomic(PRESTART_TRUTH_ARCHIVE_PATH, {
+      savedAt: new Date().toISOString(),
+      totalArchivedRaces: Object.keys(out).length,
+      entries: out,
+    });
+  } catch (err) {
+    console.error('[TurfProb RV] Failed to persist pre-start truth archive:', err);
+  }
+}
+
+function schedulePreStartTruthSave(immediate = false): void {
+  if (immediate) {
+    flushPreStartTruthArchiveToDisk();
+    return;
+  }
+  if (preStartTruthSaveTimer) return;
+  preStartTruthSaveTimer = setTimeout(() => {
+    flushPreStartTruthArchiveToDisk();
+  }, 3_000);
+}
+
+function recordPreStartTruthCheckpoint(
+  detail: RaceDetail | undefined | null,
+  rawRace?: RawRace | null,
+  forceSave = false,
+): void {
+  if (!detail || detail.isFinished) return;
+  if (detail.country && detail.country.trim().toUpperCase() !== 'FRA') return;
+  const key = normalizePreStartRaceKey(detail.raceKey);
+  if (!key) return;
+  const startMs = Date.parse(detail.startTime);
+  if (!Number.isFinite(startMs)) return;
+  const secToStart = Math.round((startMs - Date.now()) / 1000);
+  if (secToStart < 10) return;
+
+  const rawByNum = new Map<number, RawRace['runners'][number]>();
+  if (rawRace) {
+    for (const rr of rawRace.runners) rawByNum.set(rr.numPmu, rr);
+  }
+
+  const checkpoint: PreStartTruthCheckpoint = {
+    capturedAt: new Date().toISOString(),
+    secondsToStart: secToStart,
+    runners: detail.runners.map((r) => {
+      const rr = rawByNum.get(r.numPmu);
+      return {
+        numPmu: r.numPmu,
+        horseName: r.horseName,
+        currentOdds: r.currentOdds,
+        internetOdds: rr?.internetOdds ?? r.signals.internetOdds,
+        livePlaceOdds: rr?.livePlaceOdds,
+        winProb: r.winProb,
+        placeProb: r.placeProb,
+        estPlaceOdds: r.estPlaceOdds,
+        winEv: r.winEv,
+        placeEv: r.placeEv,
+        consensus: r.signals.signalConsensus,
+      };
+    }),
+    tickets: detail.tickets.map((t) => ({
+      format: t.format,
+      selection: [...t.selection],
+      estOdds: t.estOdds,
+      ev: t.ev,
+      modelProb: t.modelProb,
+      recommendedStake: t.recommendedStake,
+      recommendedPool: t.recommendedPool,
+    })),
+  };
+
+  let entry = preStartTruthArchive.get(key);
+  if (!entry) {
+    entry = {
+      raceKey: key,
+      raceDate: detail.raceDate,
+      hippodrome: detail.hippodrome,
+      country: detail.country || 'FRA',
+      discipline: detail.discipline,
+      allocation: detail.allocation,
+      runnersCount: detail.runnersCount,
+      startTime: detail.startTime,
+    };
+    preStartTruthArchive.set(key, entry);
+  }
+
+  let changed = false;
+  // Freeze T-5 min checkpoint cleanly once inside 3m..8m window
+  if (secToStart <= 480 && secToStart >= 180) {
+    if (!entry.t5 || Math.abs(secToStart - 300) < Math.abs(entry.t5.secondsToStart - 300)) {
+      entry.t5 = checkpoint;
+      changed = true;
+    }
+  }
+  // Freeze T-1 min checkpoint cleanly once inside 10s..110s window
+  if (secToStart <= 110 && secToStart >= 10) {
+    if (!entry.t1 || Math.abs(secToStart - 60) < Math.abs(entry.t1.secondsToStart - 60)) {
+      entry.t1 = checkpoint;
+      changed = true;
+    }
+  }
+  // Always keep latest pre-start fallback while >= 15s before start
+  if (secToStart >= 15) {
+    entry.latestPreStart = checkpoint;
+    changed = true;
+  }
+  if (changed) {
+    schedulePreStartTruthSave(forceSave);
+  }
+}
+
+function settlePreStartTruthArchiveFromEngine(): void {
+  if (!engineResult || preStartTruthArchive.size === 0) return;
+  let updated = false;
+  for (const raw of engineResult.rawRaceById.values()) {
+    if (!raw.isFinished || raw.officialOrder.length === 0) continue;
+    const key = normalizePreStartRaceKey(raw.raceKey);
+    const entry = preStartTruthArchive.get(key);
+    if (!entry) continue;
+    const hasNewOrder = !entry.officialOrder || entry.officialOrder.length === 0;
+    const hasNewPayouts =
+      Boolean(raw.realPayouts && Object.keys(raw.realPayouts).length > 0) &&
+      (!entry.realPayouts || Object.keys(entry.realPayouts).length < Object.keys(raw.realPayouts!).length);
+    if (hasNewOrder || hasNewPayouts) {
+      entry.officialOrder = [...raw.officialOrder];
+      if (raw.realPayouts && Object.keys(raw.realPayouts).length > 0) {
+        entry.realPayouts = { ...raw.realPayouts };
+      }
+      entry.settledAt = new Date().toISOString();
+      updated = true;
+    }
+  }
+  if (updated) {
+    schedulePreStartTruthSave(false);
+  }
+}
+
 function loadPreStartSnapshots(): void {
+  loadPreStartTruthArchive();
   try {
     if (!fs.existsSync(PRESTART_SNAPSHOTS_PATH)) return;
     const raw = JSON.parse(fs.readFileSync(PRESTART_SNAPSHOTS_PATH, 'utf8')) as {
       snapshots?: Record<string, RaceDetail>;
     };
     const entries = raw?.snapshots && typeof raw.snapshots === 'object' ? Object.entries(raw.snapshots) : [];
-    const cutoffDate = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+    const cutoffDate = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
     preStartSnapshots.clear();
     for (const [k, detail] of entries) {
       if (!detail || typeof detail !== 'object' || !Array.isArray(detail.runners) || !Array.isArray(detail.tickets)) {
@@ -112,7 +331,7 @@ function flushPreStartSnapshotsToDisk(): void {
     preStartSnapshotsSaveTimer = null;
   }
   try {
-    const cutoffDate = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+    const cutoffDate = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
     const out: Record<string, RaceDetail> = {};
     for (const [key, detail] of preStartSnapshots.entries()) {
       if (typeof detail.raceDate === 'string' && detail.raceDate < cutoffDate) {
@@ -140,6 +359,8 @@ function schedulePreStartSnapshotsSave(immediate = false): void {
 
 function capturePreStartSnapshot(detail: RaceDetail | undefined | null, forceSave = false): void {
   if (!detail || detail.isFinished) return;
+  const rawRace = engineResult?.rawRaceById.get(detail.raceId) ?? null;
+  recordPreStartTruthCheckpoint(detail, rawRace, forceSave);
   const parisToday = getParisTodayDate();
   if (detail.raceDate !== parisToday) return;
   const key = normalizePreStartRaceKey(detail.raceKey);
@@ -188,6 +409,7 @@ function restoreFrozenPreStartSnapshotsToEngine(): void {
       if (detail) capturePreStartSnapshot(detail, false);
     }
   }
+  settlePreStartTruthArchiveFromEngine();
 }
 
 let cachedRuntimeCronSecret: string | null = null;
@@ -527,8 +749,20 @@ function isConfigDifferentFromDefault(cfg: EngineConfig): boolean {
     (cfg.notifyNtfyEnabled ?? false) !== (DEFAULT_ENGINE_CONFIG.notifyNtfyEnabled ?? false) ||
     (cfg.notifyNtfyTopic ?? '') !== (DEFAULT_ENGINE_CONFIG.notifyNtfyTopic ?? '') ||
     (cfg.prioritizeHighHitFormats ?? true) !== (DEFAULT_ENGINE_CONFIG.prioritizeHighHitFormats ?? true) ||
+    (cfg.focusTopModelHighHit ?? false) !== (DEFAULT_ENGINE_CONFIG.focusTopModelHighHit ?? false) ||
     (cfg.antiLateDriftFilter ?? false) !== (DEFAULT_ENGINE_CONFIG.antiLateDriftFilter ?? false) ||
     Math.round(cfg.targetRacesPerDay ?? 0) !== Math.round(DEFAULT_ENGINE_CONFIG.targetRacesPerDay ?? 0) ||
+    (cfg.excludeForeignRaces ?? false) !== (DEFAULT_ENGINE_CONFIG.excludeForeignRaces ?? false) ||
+    (cfg.includeOfflinePmu ?? false) !== (DEFAULT_ENGINE_CONFIG.includeOfflinePmu ?? false) ||
+    (cfg.enableEnsembleModel ?? true) !== (DEFAULT_ENGINE_CONFIG.enableEnsembleModel ?? true) ||
+    Math.abs((cfg.ensembleWeight ?? 0.22) - (DEFAULT_ENGINE_CONFIG.ensembleWeight ?? 0.22)) > 1e-4 ||
+    (cfg.enablePariMutuelPoolModel ?? true) !== (DEFAULT_ENGINE_CONFIG.enablePariMutuelPoolModel ?? true) ||
+    (cfg.enablePortfolioKelly ?? true) !== (DEFAULT_ENGINE_CONFIG.enablePortfolioKelly ?? true) ||
+    Math.abs((cfg.maxRaceExposurePct ?? 0.07) - (DEFAULT_ENGINE_CONFIG.maxRaceExposurePct ?? 0.07)) > 1e-4 ||
+    (cfg.enableRegimeFilter ?? true) !== (DEFAULT_ENGINE_CONFIG.enableRegimeFilter ?? true) ||
+    (cfg.enableClvCalibration ?? true) !== (DEFAULT_ENGINE_CONFIG.enableClvCalibration ?? true) ||
+    (cfg.excludeUnpredictableRaces ?? true) !== (DEFAULT_ENGINE_CONFIG.excludeUnpredictableRaces ?? true) ||
+    (cfg.dynamicBankrollCompounding ?? true) !== (DEFAULT_ENGINE_CONFIG.dynamicBankrollCompounding ?? true) ||
     cfg.enabledFormats.length !== DEFAULT_ENGINE_CONFIG.enabledFormats.length ||
     cfg.enabledFormats.some((f) => !DEFAULT_ENGINE_CONFIG.enabledFormats.includes(f))
   );
@@ -950,6 +1184,7 @@ function enrichSimulationBet(bet: SimulationBet, allBets: SimulationBet[] = simu
 }
 
 function settlePendingBetsFromEngine(): number {
+  settlePreStartTruthArchiveFromEngine();
   if (!engineResult || simulationBets.length === 0) return 0;
   let updated = 0;
   simulationBets = simulationBets.map((bet) => {
@@ -1655,6 +1890,9 @@ async function runPreStartCycle(options: { waitInsideCron?: boolean } = {}): Pro
           freshDiffMs = freshStartMs - freshNowMs;
         }
 
+        // Archive T-5 min and T-1 min pre-start checkpoints for every French race before departure
+        recordPreStartTruthCheckpoint(freshDetail, raw, false);
+
         if (freshDiffMs > leadMs) {
           continue;
         }
@@ -1982,6 +2220,10 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
       typeof raw.prioritizeHighHitFormats === 'boolean'
         ? raw.prioritizeHighHitFormats
         : currentConfig.prioritizeHighHitFormats ?? true,
+    focusTopModelHighHit:
+      typeof raw.focusTopModelHighHit === 'boolean'
+        ? raw.focusTopModelHighHit
+        : currentConfig.focusTopModelHighHit ?? false,
     antiLateDriftFilter:
       typeof raw.antiLateDriftFilter === 'boolean'
         ? raw.antiLateDriftFilter
@@ -1997,6 +2239,40 @@ function sanitizeConfig(raw: Partial<EngineConfig>): EngineConfig {
       typeof raw.includeOfflinePmu === 'boolean'
         ? raw.includeOfflinePmu
         : currentConfig.includeOfflinePmu ?? false,
+    enableEnsembleModel:
+      typeof raw.enableEnsembleModel === 'boolean'
+        ? raw.enableEnsembleModel
+        : currentConfig.enableEnsembleModel ?? true,
+    ensembleWeight: Number(
+      clamp(raw.ensembleWeight, 0, 0.5, currentConfig.ensembleWeight ?? 0.22).toFixed(2),
+    ),
+    enablePariMutuelPoolModel:
+      typeof raw.enablePariMutuelPoolModel === 'boolean'
+        ? raw.enablePariMutuelPoolModel
+        : currentConfig.enablePariMutuelPoolModel ?? true,
+    enablePortfolioKelly:
+      typeof raw.enablePortfolioKelly === 'boolean'
+        ? raw.enablePortfolioKelly
+        : currentConfig.enablePortfolioKelly ?? true,
+    maxRaceExposurePct: Number(
+      clamp(raw.maxRaceExposurePct, 0.02, 0.15, currentConfig.maxRaceExposurePct ?? 0.07).toFixed(3),
+    ),
+    enableRegimeFilter:
+      typeof raw.enableRegimeFilter === 'boolean'
+        ? raw.enableRegimeFilter
+        : currentConfig.enableRegimeFilter ?? true,
+    enableClvCalibration:
+      typeof raw.enableClvCalibration === 'boolean'
+        ? raw.enableClvCalibration
+        : currentConfig.enableClvCalibration ?? true,
+    excludeUnpredictableRaces:
+      typeof raw.excludeUnpredictableRaces === 'boolean'
+        ? raw.excludeUnpredictableRaces
+        : currentConfig.excludeUnpredictableRaces ?? true,
+    dynamicBankrollCompounding:
+      typeof raw.dynamicBankrollCompounding === 'boolean'
+        ? raw.dynamicBankrollCompounding
+        : currentConfig.dynamicBankrollCompounding ?? true,
   };
 }
 
@@ -2447,7 +2723,11 @@ function requireAuth(req: AuthenticatedRequest, res: express.Response, next: exp
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  const defaultJsonParser = express.json({ limit: '1mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/prestart-truth/import') return next();
+    return defaultJsonParser(req, res, next);
+  });
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     next();
@@ -2983,10 +3263,20 @@ async function startServer() {
       kellyFraction: opt.bestConfig.kellyFraction,
       maxStakePct: opt.bestConfig.maxStakePct,
       prioritizeHighHitFormats: opt.bestConfig.prioritizeHighHitFormats,
+      focusTopModelHighHit: baseCfg.focusTopModelHighHit === true,
       antiLateDriftFilter: opt.bestConfig.antiLateDriftFilter,
       targetRacesPerDay: Math.round(opt.bestConfig.targetRacesPerDay ?? baseCfg.targetRacesPerDay ?? 0),
       excludeForeignRaces: baseCfg.excludeForeignRaces === true,
       includeOfflinePmu: baseCfg.includeOfflinePmu === true,
+      enableEnsembleModel: baseCfg.enableEnsembleModel !== false,
+      ensembleWeight: baseCfg.ensembleWeight ?? 0.22,
+      enablePariMutuelPoolModel: baseCfg.enablePariMutuelPoolModel !== false,
+      enablePortfolioKelly: baseCfg.enablePortfolioKelly !== false,
+      maxRaceExposurePct: baseCfg.maxRaceExposurePct ?? 0.07,
+      enableRegimeFilter: baseCfg.enableRegimeFilter !== false,
+      enableClvCalibration: baseCfg.enableClvCalibration !== false,
+      excludeUnpredictableRaces: baseCfg.excludeUnpredictableRaces !== false,
+      dynamicBankrollCompounding: baseCfg.dynamicBankrollCompounding !== false,
       enabledFormats: [...opt.bestConfig.enabledFormats],
     };
 
@@ -3135,6 +3425,568 @@ async function startServer() {
     restoreFrozenPreStartSnapshotsToEngine();
     settlePendingBetsFromEngine();
     res.json(buildSummaryResponse());
+  });
+
+  function escapeCsvCell(raw: unknown): string {
+    const str = raw == null ? '' : String(raw);
+    const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    if (/[",\n\r]/.test(neutralized)) {
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    }
+    return neutralized;
+  }
+
+  function evaluatePreStartTruthSummary() {
+    settlePreStartTruthArchiveFromEngine();
+    const allEntries = Array.from(preStartTruthArchive.values()).sort((a, b) => {
+      const da = `${a.raceDate}T${a.startTime || ''}`;
+      const db = `${b.raceDate}T${b.startTime || ''}`;
+      return db.localeCompare(da);
+    });
+
+    let settledRacesCount = 0;
+    let withT5Count = 0;
+    let withT1Count = 0;
+    let withRealPayoutsCount = 0;
+    let minDate: string | null = null;
+    let maxDate: string | null = null;
+
+    let ticketsCount = 0;
+    let wonTicketsCount = 0;
+    let totalStake = 0;
+    let totalReturn = 0;
+
+    let modelPickRaces = 0;
+    let modelWinHits = 0;
+    let modelPlaceHits = 0;
+    let marketWinHits = 0;
+    let marketPlaceHits = 0;
+
+    const recentEntries = [];
+
+    for (const entry of allEntries) {
+      if (entry.t5) withT5Count += 1;
+      if (entry.t1) withT1Count += 1;
+      if (!minDate || entry.raceDate < minDate) minDate = entry.raceDate;
+      if (!maxDate || entry.raceDate > maxDate) maxDate = entry.raceDate;
+
+      const order = Array.isArray(entry.officialOrder) ? entry.officialOrder : [];
+      const isSettled = order.length > 0;
+      const hasRealPayouts = Boolean(entry.realPayouts && Object.keys(entry.realPayouts).length > 0);
+      if (isSettled) settledRacesCount += 1;
+      if (hasRealPayouts) withRealPayoutsCount += 1;
+
+      const cp = entry.t1 || entry.t5 || entry.latestPreStart;
+      const placeCutoff = entry.runnersCount <= 7 ? 2 : 3;
+
+      let top1ModelNum: number | null = null;
+      let top1ModelName: string | null = null;
+      let top1MarketNum: number | null = null;
+      let top1ModelWon: boolean | null = null;
+      let top1ModelPlaced: boolean | null = null;
+
+      if (cp && cp.runners.length > 0) {
+        const sortedModel = [...cp.runners].sort((a, b) => b.winProb - a.winProb);
+        const sortedMarket = [...cp.runners]
+          .filter((r) => (r.internetOdds ?? r.currentOdds) > 1)
+          .sort((a, b) => (a.internetOdds ?? a.currentOdds) - (b.internetOdds ?? b.currentOdds));
+        top1ModelNum = sortedModel[0]?.numPmu ?? null;
+        top1ModelName = sortedModel[0]?.horseName ?? null;
+        top1MarketNum = sortedMarket[0]?.numPmu ?? null;
+
+        if (isSettled && top1ModelNum != null && top1MarketNum != null) {
+          modelPickRaces += 1;
+          top1ModelWon = order[0] === top1ModelNum;
+          top1ModelPlaced = order.slice(0, placeCutoff).includes(top1ModelNum);
+          if (top1ModelWon) modelWinHits += 1;
+          if (top1ModelPlaced) modelPlaceHits += 1;
+          if (order[0] === top1MarketNum) marketWinHits += 1;
+          if (order.slice(0, placeCutoff).includes(top1MarketNum)) marketPlaceHits += 1;
+        }
+      }
+
+      let raceTicketsCount = 0;
+      let raceWonCount = 0;
+      let raceStake = 0;
+      let raceReturn = 0;
+
+      if (cp && Array.isArray(cp.tickets) && cp.tickets.length > 0) {
+        for (const t of cp.tickets) {
+          const stake = Math.max(0, Number(t.recommendedStake) || 0);
+          if (stake <= 0) continue;
+          raceTicketsCount += 1;
+          if (isSettled) {
+            ticketsCount += 1;
+            totalStake += stake;
+            raceStake += stake;
+            const realRet = resolveRealPayoutReturn(
+              t.format,
+              t.selection,
+              stake,
+              order,
+              entry.runnersCount,
+              entry.realPayouts,
+            );
+            const ret =
+              realRet !== null
+                ? realRet
+                : settlePmuBet(t.format, t.selection, stake, t.estOdds, order, entry.runnersCount).payoutReturn;
+            totalReturn += ret;
+            raceReturn += ret;
+            if (ret > 0) {
+              wonTicketsCount += 1;
+              raceWonCount += 1;
+            }
+          }
+        }
+      }
+
+      if (recentEntries.length < 40) {
+        recentEntries.push({
+          raceKey: entry.raceKey,
+          raceDate: entry.raceDate,
+          hippodrome: entry.hippodrome,
+          country: entry.country,
+          discipline: entry.discipline,
+          allocation: entry.allocation,
+          runnersCount: entry.runnersCount,
+          startTime: entry.startTime,
+          hasT5: Boolean(entry.t5),
+          hasT1: Boolean(entry.t1),
+          isSettled,
+          hasRealPayouts,
+          officialOrder: order.slice(0, 5),
+          ticketsCount: raceTicketsCount,
+          wonTicketsCount: raceWonCount,
+          stake: Number(raceStake.toFixed(2)),
+          returnAmount: Number(raceReturn.toFixed(2)),
+          netProfit: Number((raceReturn - raceStake).toFixed(2)),
+          top1ModelNum,
+          top1ModelName,
+          top1ModelWon,
+          top1ModelPlaced,
+          top1MarketNum,
+        });
+      }
+    }
+
+    const netProfit = Number((totalReturn - totalStake).toFixed(2));
+    return {
+      totalArchivedRaces: allEntries.length,
+      settledRacesCount,
+      withT5Count,
+      withT1Count,
+      withRealPayoutsCount,
+      minDate,
+      maxDate,
+      performance: {
+        ticketsCount,
+        wonTicketsCount,
+        hitRatePct: ticketsCount > 0 ? Number(((wonTicketsCount / ticketsCount) * 100).toFixed(1)) : 0,
+        totalStake: Number(totalStake.toFixed(2)),
+        totalReturn: Number(totalReturn.toFixed(2)),
+        netProfit,
+        roiPct: totalStake > 0 ? Number(((netProfit / totalStake) * 100).toFixed(2)) : 0,
+        top1ModelWinPct: modelPickRaces > 0 ? Number(((modelWinHits / modelPickRaces) * 100).toFixed(1)) : null,
+        top1ModelPlacePct: modelPickRaces > 0 ? Number(((modelPlaceHits / modelPickRaces) * 100).toFixed(1)) : null,
+        top1MarketWinPct: modelPickRaces > 0 ? Number(((marketWinHits / modelPickRaces) * 100).toFixed(1)) : null,
+        top1MarketPlacePct: modelPickRaces > 0 ? Number(((marketPlaceHits / modelPickRaces) * 100).toFixed(1)) : null,
+      },
+      recentEntries,
+    };
+  }
+
+  app.get('/api/prestart-truth', (_req, res) => {
+    res.json(evaluatePreStartTruthSummary());
+  });
+
+  app.get('/api/prestart-truth/export', (req, res) => {
+    settlePreStartTruthArchiveFromEngine();
+    const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : 'json';
+    if (format === 'csv') {
+      const rows: string[] = [
+        'race_key,race_date,hippodrome,discipline,allocation,runners,has_t5,has_t1,is_settled,has_real_payouts,official_order,format,selection,stake_eur,est_odds,model_prob,ev_pct,return_eur,net_profit_eur',
+      ];
+      const allEntries = Array.from(preStartTruthArchive.values()).sort((a, b) =>
+        `${b.raceDate}T${b.startTime || ''}`.localeCompare(`${a.raceDate}T${a.startTime || ''}`),
+      );
+      for (const entry of allEntries) {
+        const cp = entry.t1 || entry.t5 || entry.latestPreStart;
+        const order = Array.isArray(entry.officialOrder) ? entry.officialOrder : [];
+        const isSettled = order.length > 0;
+        const hasReal = Boolean(entry.realPayouts && Object.keys(entry.realPayouts).length > 0);
+        const tickets = cp?.tickets ?? [];
+        if (tickets.length === 0) {
+          rows.push(
+            [
+              entry.raceKey,
+              entry.raceDate,
+              entry.hippodrome,
+              entry.discipline,
+              entry.allocation,
+              entry.runnersCount,
+              entry.t5 ? '1' : '0',
+              entry.t1 ? '1' : '0',
+              isSettled ? '1' : '0',
+              hasReal ? '1' : '0',
+              order.slice(0, 5).join('-'),
+              '',
+              '',
+              '0',
+              '',
+              '',
+              '',
+              '0',
+              '0',
+            ]
+              .map(escapeCsvCell)
+              .join(','),
+          );
+          continue;
+        }
+        for (const t of tickets) {
+          const stake = Math.max(0, Number(t.recommendedStake) || 0);
+          let ret = 0;
+          if (isSettled && stake > 0) {
+            const realRet = resolveRealPayoutReturn(
+              t.format,
+              t.selection,
+              stake,
+              order,
+              entry.runnersCount,
+              entry.realPayouts,
+            );
+            ret =
+              realRet !== null
+                ? realRet
+                : settlePmuBet(t.format, t.selection, stake, t.estOdds, order, entry.runnersCount).payoutReturn;
+          }
+          rows.push(
+            [
+              entry.raceKey,
+              entry.raceDate,
+              entry.hippodrome,
+              entry.discipline,
+              entry.allocation,
+              entry.runnersCount,
+              entry.t5 ? '1' : '0',
+              entry.t1 ? '1' : '0',
+              isSettled ? '1' : '0',
+              hasReal ? '1' : '0',
+              order.slice(0, 5).join('-'),
+              t.format,
+              t.selection.join('-'),
+              stake.toFixed(2),
+              Number(t.estOdds || 0).toFixed(2),
+              (Number(t.modelProb || 0) * 100).toFixed(1),
+              (Number(t.ev || 0) * 100).toFixed(1),
+              ret.toFixed(2),
+              (ret - stake).toFixed(2),
+            ]
+              .map(escapeCsvCell)
+              .join(','),
+          );
+        }
+      }
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="prob-qg-prestart-truth-archive.csv"');
+      return res.send(rows.join('\n'));
+    }
+
+    const out: Record<string, PreStartTruthEntry> = {};
+    for (const [k, v] of preStartTruthArchive.entries()) {
+      out[k] = v;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="prob-qg-prestart-truth-archive.json"');
+    return res.send(
+      JSON.stringify(
+        {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          totalArchivedRaces: Object.keys(out).length,
+          entries: out,
+        },
+        null,
+        2,
+      ),
+    );
+  });
+
+  app.post('/api/prestart-truth/import', express.json({ limit: '6mb' }), (req, res) => {
+    const rawEntries = req.body?.entries;
+    if (!rawEntries || typeof rawEntries !== 'object' || Array.isArray(rawEntries)) {
+      return res.status(400).json({ error: 'Fichier invalide : objet "entries" requis.' });
+    }
+    const pairs = Object.entries(rawEntries as Record<string, unknown>);
+    if (pairs.length === 0) {
+      return res.status(400).json({ error: 'Aucune course trouvée dans le fichier importé.' });
+    }
+    if (pairs.length > 3500) {
+      return res.status(400).json({ error: 'Archive trop volumineuse (maximum 3 500 courses par import).' });
+    }
+
+    const cutoffDate = new Date(Date.now() - 365 * 86_400_000).toISOString().slice(0, 10);
+    const ALLOWED_FORMATS_SET = new Set<string>(ALL_PMU_FORMATS);
+    const ALLOWED_DISCIPLINES = new Set<string>(['ATTELE', 'MONTE', 'PLAT', 'OBSTACLE']);
+    const sanitizeImportedCheckpoint = (rawCp: unknown): PreStartTruthCheckpoint | undefined => {
+      if (!rawCp || typeof rawCp !== 'object' || Array.isArray(rawCp)) return undefined;
+      const cp = rawCp as Partial<PreStartTruthCheckpoint>;
+      if (!Array.isArray(cp.runners) || cp.runners.length === 0) return undefined;
+      const runners = cp.runners
+        .slice(0, 30)
+        .filter((r): r is PreStartTruthCheckpoint['runners'][number] => Boolean(r && typeof r === 'object'))
+        .map((r) => ({
+          numPmu: Math.max(1, Math.min(30, Math.round(Number(r.numPmu) || 0))),
+          horseName: typeof r.horseName === 'string' ? r.horseName.slice(0, 80) : '',
+          currentOdds: Number.isFinite(Number(r.currentOdds)) ? Math.max(1, Math.min(999, Number(r.currentOdds))) : 1,
+          ...(Number.isFinite(Number(r.internetOdds))
+            ? { internetOdds: Math.max(1, Math.min(999, Number(r.internetOdds))) }
+            : {}),
+          ...(Number.isFinite(Number(r.livePlaceOdds))
+            ? { livePlaceOdds: Math.max(1, Math.min(999, Number(r.livePlaceOdds))) }
+            : {}),
+          winProb: Number.isFinite(Number(r.winProb)) ? Math.max(0, Math.min(1, Number(r.winProb))) : 0,
+          placeProb: Number.isFinite(Number(r.placeProb)) ? Math.max(0, Math.min(1, Number(r.placeProb))) : 0,
+          estPlaceOdds: Number.isFinite(Number(r.estPlaceOdds)) ? Math.max(1, Math.min(999, Number(r.estPlaceOdds))) : 1,
+          winEv: Number.isFinite(Number(r.winEv)) ? Math.max(-1, Math.min(50, Number(r.winEv))) : 0,
+          placeEv: Number.isFinite(Number(r.placeEv)) ? Math.max(-1, Math.min(50, Number(r.placeEv))) : 0,
+          ...(Number.isFinite(Number(r.consensus))
+            ? { consensus: Math.max(0, Math.min(100, Number(r.consensus))) }
+            : {}),
+        }))
+        .filter((r) => r.numPmu >= 1);
+      if (runners.length === 0) return undefined;
+      const tickets = Array.isArray(cp.tickets)
+        ? cp.tickets
+            .slice(0, 20)
+            .filter(
+              (t): t is PreStartTruthCheckpoint['tickets'][number] =>
+                Boolean(t && typeof t === 'object' && typeof t.format === 'string' && ALLOWED_FORMATS_SET.has(t.format) && Array.isArray(t.selection)),
+            )
+            .map((t) => ({
+              format: t.format,
+              selection: t.selection
+                .slice(0, 8)
+                .map((n) => Math.round(Number(n)))
+                .filter((n) => Number.isFinite(n) && n >= 1 && n <= 30),
+              estOdds: Number.isFinite(Number(t.estOdds)) ? Math.max(1, Math.min(10000, Number(t.estOdds))) : 1,
+              ev: Number.isFinite(Number(t.ev)) ? Math.max(-1, Math.min(50, Number(t.ev))) : 0,
+              modelProb: Number.isFinite(Number(t.modelProb)) ? Math.max(0, Math.min(1, Number(t.modelProb))) : 0,
+              recommendedStake: Number.isFinite(Number(t.recommendedStake))
+                ? Math.max(0, Math.min(10000, Number(t.recommendedStake)))
+                : 0,
+              ...(t.recommendedPool === 'INTERNET' || t.recommendedPool === 'OFFLINE'
+                ? { recommendedPool: t.recommendedPool }
+                : {}),
+            }))
+            .filter((t) => t.selection.length > 0)
+        : [];
+      return {
+        capturedAt: typeof cp.capturedAt === 'string' ? cp.capturedAt.slice(0, 40) : new Date().toISOString(),
+        secondsToStart: Number.isFinite(Number(cp.secondsToStart))
+          ? Math.max(0, Math.min(86400, Math.round(Number(cp.secondsToStart))))
+          : 0,
+        runners,
+        tickets,
+      };
+    };
+
+    const sanitizeImportedRealPayouts = (rawPayouts: unknown): RawRaceRealPayouts | undefined => {
+      if (!rawPayouts || typeof rawPayouts !== 'object' || Array.isArray(rawPayouts)) return undefined;
+      const out: Record<string, Record<string, number>> = Object.create(null);
+      let sections = 0;
+      for (const [k, v] of Object.entries(rawPayouts as Record<string, unknown>)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+        const inner: Record<string, number> = Object.create(null);
+        let count = 0;
+        for (const [selKey, mult] of Object.entries(v as Record<string, unknown>)) {
+          if (selKey === '__proto__' || selKey === 'constructor' || selKey === 'prototype') continue;
+          if (selKey.length > 32) continue;
+          const num = Number(mult);
+          if (Number.isFinite(num) && num >= 0 && num <= 100000) {
+            inner[selKey] = num;
+            count += 1;
+            if (count >= 40) break;
+          }
+        }
+        if (count > 0) {
+          out[k] = { ...inner };
+          sections += 1;
+          if (sections >= 20) break;
+        }
+      }
+      return sections > 0 ? ({ ...out } as RawRaceRealPayouts) : undefined;
+    };
+
+    let importedCount = 0;
+
+    for (const [rawKey, rawVal] of pairs) {
+      if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
+      const e = rawVal as Partial<PreStartTruthEntry>;
+      const raceKey = normalizePreStartRaceKey(typeof e.raceKey === 'string' ? e.raceKey : rawKey);
+      if (!raceKey || raceKey.length > 48 || !/^[A-Z0-9_-]+$/.test(raceKey)) continue;
+      if (typeof e.raceDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(e.raceDate)) continue;
+      if (e.raceDate < cutoffDate) continue;
+      if (typeof e.hippodrome !== 'string' || e.hippodrome.length === 0 || e.hippodrome.length > 100) continue;
+
+      const existing = preStartTruthArchive.get(raceKey);
+      const disciplineStr = typeof e.discipline === 'string' && ALLOWED_DISCIPLINES.has(e.discipline) ? e.discipline : undefined;
+      const cleanT5 = sanitizeImportedCheckpoint(e.t5);
+      const cleanT1 = sanitizeImportedCheckpoint(e.t1);
+      const cleanLatest = sanitizeImportedCheckpoint(e.latestPreStart);
+      const cleanPayouts = sanitizeImportedRealPayouts(e.realPayouts);
+      const merged: PreStartTruthEntry = {
+        raceKey,
+        raceDate: e.raceDate,
+        hippodrome: e.hippodrome.slice(0, 100),
+        country: typeof e.country === 'string' ? e.country.slice(0, 12) : existing?.country ?? 'FRA',
+        discipline: (disciplineStr ?? existing?.discipline ?? 'ATTELE') as Discipline,
+        allocation: Number.isFinite(Number(e.allocation)) ? Math.max(0, Number(e.allocation)) : existing?.allocation ?? 0,
+        runnersCount: Number.isFinite(Number(e.runnersCount)) ? Math.max(0, Math.min(30, Math.round(Number(e.runnersCount)))) : existing?.runnersCount ?? 0,
+        startTime: typeof e.startTime === 'string' ? e.startTime.slice(0, 40) : existing?.startTime ?? '',
+        t5: existing?.t5 ?? cleanT5,
+        t1: existing?.t1 ?? cleanT1,
+        latestPreStart: existing?.latestPreStart ?? cleanLatest,
+        officialOrder:
+          existing?.officialOrder && existing.officialOrder.length > 0
+            ? existing.officialOrder
+            : Array.isArray(e.officialOrder)
+              ? e.officialOrder.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)).slice(0, 20)
+              : undefined,
+        realPayouts:
+          existing?.realPayouts && Object.keys(existing.realPayouts).length > 0
+            ? existing.realPayouts
+            : cleanPayouts,
+        settledAt: existing?.settledAt ?? (typeof e.settledAt === 'string' ? e.settledAt.slice(0, 40) : undefined),
+      };
+      preStartTruthArchive.set(raceKey, merged);
+      importedCount += 1;
+    }
+
+    settlePreStartTruthArchiveFromEngine();
+    flushPreStartTruthArchiveToDisk();
+    return res.json({
+      ok: true,
+      importedCount,
+      summary: evaluatePreStartTruthSummary(),
+    });
+  });
+
+  app.post('/api/engine/compare-strategies', (req, res) => {
+    if (!dataset || !engineResult) return res.status(503).json({ error: 'Moteur non initialisé' });
+    const t0 = Date.now();
+    const baseCfg = req.body?.config ? sanitizeConfig(req.body.config) : currentConfig;
+
+    const allFinishedDates = Array.from(
+      new Set(
+        dataset.races
+          .filter((r) => r.isFinished && typeof r.raceDate === 'string')
+          .map((r) => r.raceDate),
+      ),
+    ).sort();
+    const latestDate = allFinishedDates[allFinishedDates.length - 1] || getParisTodayDate();
+    const latestMs = Date.parse(`${latestDate}T12:00:00Z`);
+    const cutoff30d = Number.isFinite(latestMs)
+      ? new Date(latestMs - 30 * 86_400_000).toISOString().slice(0, 10)
+      : latestDate;
+    const recentDatesSet = new Set(allFinishedDates.filter((d) => d >= cutoff30d));
+
+    const buildSide = (
+      key: 'standard' | 'focusTopModelHighHit',
+      label: string,
+      focusFlag: boolean,
+    ) => {
+      const cfg: EngineConfig = { ...baseCfg, focusTopModelHighHit: focusFlag };
+      const run = runWalkForwardEngine(dataset!, cfg, [], undefined, simulationBets);
+      const h = run.summary.headline;
+
+      let recentBets = 0;
+      let recentWon = 0;
+      let recentStake = 0;
+      let recentReturn = 0;
+      const recentActiveDays = new Set<string>();
+      const recentRacesWithBets = new Set<number>();
+
+      for (const detail of run.raceDetailsById.values()) {
+        if (!detail.isFinished || detail.raceDate < cutoff30d) continue;
+        if (!detail.tickets || detail.tickets.length === 0) continue;
+        let raceHadBet = false;
+        for (const t of detail.tickets) {
+          if (t.recommendedStake <= 0) continue;
+          raceHadBet = true;
+          recentBets += 1;
+          recentStake += t.recommendedStake;
+          recentReturn += t.payoutReturn;
+          if (t.isHit === true || t.payoutReturn > 0) recentWon += 1;
+        }
+        if (raceHadBet) {
+          recentActiveDays.add(detail.raceDate);
+          recentRacesWithBets.add(detail.raceId);
+        }
+      }
+
+      const recentDaysDenom = Math.max(1, recentDatesSet.size || recentActiveDays.size);
+      const recentNet = Number((recentReturn - recentStake).toFixed(2));
+      const globalHitRate = h.v2CalHitRatePct ?? 0;
+      const globalWon = Math.round((h.v2BetsCount * globalHitRate) / 100);
+
+      return {
+        key,
+        label,
+        global: {
+          betsCount: h.v2BetsCount,
+          wonCount: globalWon,
+          hitRatePct: globalHitRate,
+          totalStake: h.v2CalStake,
+          totalReturn: h.v2CalReturn,
+          netProfit: h.v2CalNetProfit,
+          roiPct: h.v2CalRoiPct,
+          racesPerDay: h.racesPerDay,
+          sharpeRatio: h.sharpeRatio,
+          maxDrawdownPct: h.maxDrawdownPct,
+        },
+        recent30d: {
+          betsCount: recentBets,
+          wonCount: recentWon,
+          hitRatePct: recentBets > 0 ? Number(((recentWon / recentBets) * 100).toFixed(1)) : 0,
+          totalStake: Number(recentStake.toFixed(2)),
+          totalReturn: Number(recentReturn.toFixed(2)),
+          netProfit: recentNet,
+          roiPct: recentStake > 0 ? Number(((recentNet / recentStake) * 100).toFixed(2)) : 0,
+          racesPerDay: Number((recentRacesWithBets.size / recentDaysDenom).toFixed(1)),
+        },
+        topFormats: run.summary.byFormat
+          .filter((f) => f.betsCount > 0)
+          .sort((a, b) => b.betsCount - a.betsCount)
+          .slice(0, 5)
+          .map((f) => ({
+            format: f.format,
+            label: f.label,
+            betsCount: f.betsCount,
+            hitRatePct: f.hitRatePct,
+            roiPct: f.roiPct,
+            netProfit: Number((f.totalReturn - f.totalStake).toFixed(2)),
+          })),
+      };
+    };
+
+    const standard = buildSide('standard', 'Stratégie Standard (défaut)', false);
+    const focusTopModelHighHit = buildSide(
+      'focusTopModelHighHit',
+      'Simple Placé & N°1 contre favori',
+      true,
+    );
+
+    return res.json({
+      activeStrategy: baseCfg.focusTopModelHighHit === true ? 'focusTopModelHighHit' : 'standard',
+      recentWindowLabel: `${cutoff30d} → ${latestDate}`,
+      recentDaysCount: recentDatesSet.size,
+      computeTimeMs: Date.now() - t0,
+      standard,
+      focusTopModelHighHit,
+    });
   });
 
   function buildSimulationPayload() {

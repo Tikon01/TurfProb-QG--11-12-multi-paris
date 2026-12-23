@@ -23,6 +23,8 @@ import {
   saveEngineConfig,
   saveLocalEngineConfig,
 } from '../lib/api';
+import { PreStartTruthArchiveCard } from './PreStartTruthArchiveCard';
+import { V3ProEnginePanel } from './V3ProEnginePanel';
 
 interface WalkForwardLabViewProps {
   summary: TrackRecordSummary;
@@ -155,9 +157,39 @@ export function WalkForwardLabView({
       nextCfg.prioritizeHighHitFormats !== false ? 'Activé' : 'Désactivé',
     );
     pushDiff(
+      'Placé & N°1 contre favori',
+      prevCfg.focusTopModelHighHit === true ? 'Activé' : 'Désactivé',
+      nextCfg.focusTopModelHighHit === true ? 'Activé' : 'Désactivé',
+    );
+    pushDiff(
       'Anti-dérive tardive',
       prevCfg.antiLateDriftFilter === true ? 'Activé' : 'Désactivé',
       nextCfg.antiLateDriftFilter === true ? 'Activé' : 'Désactivé',
+    );
+    pushDiff(
+      'V3 Ensembliste+PL',
+      prevCfg.enableEnsembleModel !== false ? `${Math.round((prevCfg.ensembleWeight ?? 0.22) * 100)} %` : 'OFF',
+      nextCfg.enableEnsembleModel !== false ? `${Math.round((nextCfg.ensembleWeight ?? 0.22) * 100)} %` : 'OFF',
+    );
+    pushDiff(
+      'V3 Pari-Mutuel',
+      prevCfg.enablePariMutuelPoolModel !== false ? 'Actif' : 'OFF',
+      nextCfg.enablePariMutuelPoolModel !== false ? 'Actif' : 'OFF',
+    );
+    pushDiff(
+      'V3 Portfolio Kelly',
+      prevCfg.enablePortfolioKelly !== false ? `${((prevCfg.maxRaceExposurePct ?? 0.07) * 100).toFixed(1)} % BK` : 'OFF',
+      nextCfg.enablePortfolioKelly !== false ? `${((nextCfg.maxRaceExposurePct ?? 0.07) * 100).toFixed(1)} % BK` : 'OFF',
+    );
+    pushDiff(
+      'V3 Convergence',
+      prevCfg.enableRegimeFilter !== false ? 'Actif' : 'OFF',
+      nextCfg.enableRegimeFilter !== false ? 'Actif' : 'OFF',
+    );
+    pushDiff(
+      'V3 Calibration F-L',
+      prevCfg.enableClvCalibration !== false ? 'Actif' : 'OFF',
+      nextCfg.enableClvCalibration !== false ? 'Actif' : 'OFF',
     );
     if ([...prevCfg.enabledFormats].sort().join(',') !== [...nextCfg.enabledFormats].sort().join(',')) {
       pushDiff('Formats PMU', `${prevCfg.enabledFormats.length} actifs`, `${nextCfg.enabledFormats.length} actifs`);
@@ -677,7 +709,7 @@ export function WalkForwardLabView({
           </div>
         </div>
         <div className="text-[11px] text-slate-700 dark:text-slate-300 font-mono-num">
-          Paramètres actifs (appliqués à la simulation) : Cible {(activeEngineCfg.targetRacesPerDay ?? 0) > 0 ? `${activeEngineCfg.targetRacesPerDay} courses/j` : 'OFF'} · Réunions : {activeEngineCfg.excludeForeignRaces === true ? 'France uniquement' : 'Toutes'} · Masse : {activeEngineCfg.includeOfflinePmu === true ? 'e-PMU + Point de vente' : 'e-PMU Internet'} · Ouverture {Math.round(activeEngineCfg.recommendationOpenness ?? 50)}% · Proba min {Math.round((activeEngineCfg.minBetWinProb ?? 0) * 100)}% · EV min G/P/Exo {(activeEngineCfg.minEvWin * 100).toFixed(0)}% / {(activeEngineCfg.minEvPlace * 100).toFixed(0)}% / {(activeEngineCfg.minEvExotic * 100).toFixed(0)}% · Kelly {Math.round(activeEngineCfg.kellyFraction * 100)}% · Mise max {(activeEngineCfg.maxStakePct * 100).toFixed(1)}% · Haut taux : {activeEngineCfg.prioritizeHighHitFormats !== false ? 'Activé' : 'Désactivé'} · Anti-dérive : {activeEngineCfg.antiLateDriftFilter === true ? 'Activé' : 'Désactivé'}.
+          Paramètres actifs (appliqués à la simulation) : V3 Pro ({(activeEngineCfg.enableEnsembleModel !== false ? 1 : 0) + (activeEngineCfg.enablePariMutuelPoolModel !== false ? 1 : 0) + (activeEngineCfg.enablePortfolioKelly !== false ? 1 : 0) + (activeEngineCfg.enableRegimeFilter !== false ? 1 : 0) + (activeEngineCfg.enableClvCalibration !== false ? 1 : 0)}/5 blocs · Imprévisibles : {activeEngineCfg.excludeUnpredictableRaces !== false ? 'Écartées' : 'Incluses'} · Capitalisation : {activeEngineCfg.dynamicBankrollCompounding !== false ? 'Dynamique' : 'Fixe'}) · Cible {(activeEngineCfg.targetRacesPerDay ?? 0) > 0 ? `${activeEngineCfg.targetRacesPerDay} courses/j` : 'OFF'} · Réunions : {activeEngineCfg.excludeForeignRaces === true ? 'France uniquement' : 'Toutes'} · Masse : {activeEngineCfg.includeOfflinePmu === true ? 'e-PMU + Point de vente' : 'e-PMU Internet'} · Ouverture {Math.round(activeEngineCfg.recommendationOpenness ?? 50)}% · Proba min {Math.round((activeEngineCfg.minBetWinProb ?? 0) * 100)}% · EV min G/P/Exo {(activeEngineCfg.minEvWin * 100).toFixed(0)}% / {(activeEngineCfg.minEvPlace * 100).toFixed(0)}% / {(activeEngineCfg.minEvExotic * 100).toFixed(0)}% · Kelly {Math.round(activeEngineCfg.kellyFraction * 100)}% · Mise max {(activeEngineCfg.maxStakePct * 100).toFixed(1)}% · Haut taux : {activeEngineCfg.prioritizeHighHitFormats !== false ? 'Activé' : 'Désactivé'} · Anti-dérive : {activeEngineCfg.antiLateDriftFilter === true ? 'Activé' : 'Désactivé'}.
         </div>
         {engineStatsBanner?.changedParams && engineStatsBanner.changedParams.length > 0 && (
           <div className="pt-1.5 border-t border-emerald-200/70 dark:border-emerald-900/70 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono-num text-emerald-900 dark:text-emerald-200">
@@ -691,39 +723,14 @@ export function WalkForwardLabView({
         )}
       </div>
 
-      {/* Current Live Result Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800 text-xs">
-        <div className="p-4">
-          <span className="text-slate-500 dark:text-slate-400">Dernier calcul</span>
-          <p className="mt-1 text-base font-semibold font-mono-num text-slate-900 dark:text-slate-100">
-            {summary.datasetStats.computeTimeMs} ms
-          </p>
-        </div>
-        <div className="p-4">
-          <span className="text-slate-500 dark:text-slate-400">Brier Gagnant</span>
-          <p className="mt-1 text-base font-semibold font-mono-num text-slate-900 dark:text-slate-100">
-            {fmtBrier(summary.headline.v2CalBrierWin)}
-          </p>
-        </div>
-        <div className="p-4">
-          <span className="text-slate-500 dark:text-slate-400">Brier Placé</span>
-          <p className="mt-1 text-base font-semibold font-mono-num text-slate-900 dark:text-slate-100">
-            {fmtBrier(summary.headline.v2CalBrierPlace)}
-          </p>
-        </div>
-        <div className="p-4">
-          <span className="text-slate-500 dark:text-slate-400">ROI Walk-Forward</span>
-          <p className="mt-1 text-base font-semibold font-mono-num text-emerald-700 dark:text-emerald-400">
-            {fmtPct(summary.headline.v2CalRoiPct, true)}
-          </p>
-        </div>
-        <div className="p-4">
-          <span className="text-slate-500 dark:text-slate-400">Profit net</span>
-          <p className="mt-1 text-base font-semibold font-mono-num text-emerald-700 dark:text-emerald-400">
-            {fmtEur(summary.headline.v2CalNetProfit, true)}
-          </p>
-        </div>
-      </div>
+      {/* V3 Pro 5-Block Architecture, Quant Health & 1-Click Presets */}
+      <V3ProEnginePanel
+        config={config}
+        summary={summary}
+        busy={running || saving || optimizing}
+        onUpdateConfig={updateConfig}
+        onRecalculate={handleRecalculate}
+      />
 
       {/* Controls Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -1678,6 +1685,8 @@ export function WalkForwardLabView({
           </div>
         )}
       </section>
+
+      <PreStartTruthArchiveCard onNotify={onNotify} />
     </div>
   );
 }

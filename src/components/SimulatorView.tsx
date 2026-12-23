@@ -431,13 +431,6 @@ export function SimulatorView({
   );
   const [savingLeadSec, setSavingLeadSec] = useState(false);
   const leadSaveTimerRef = useRef<number | null>(null);
-  const [stakeScaleDraft, setStakeScaleDraft] = useState<number>(() =>
-    Math.max(0, Math.min(300, Math.round(engineConfig?.stakeScalePct ?? 100))),
-  );
-  const [savingStakeScale, setSavingStakeScale] = useState(false);
-  const stakeScaleTimerRef = useRef<number | null>(null);
-  const [savingHighHitToggle, setSavingHighHitToggle] = useState(false);
-  const [savingAntiDriftToggle, setSavingAntiDriftToggle] = useState(false);
   const [raceScenarios, setRaceScenarios] = useState<MultiBetScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
   const [placingScenarioId, setPlacingScenarioId] = useState<string | null>(null);
@@ -460,6 +453,8 @@ export function SimulatorView({
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [cronPanelOpen, setCronPanelOpen] = useState(false);
   const [copiedCronUrl, setCopiedCronUrl] = useState(false);
+  const [copiedCronBaseUrl, setCopiedCronBaseUrl] = useState(false);
+  const [copiedCronHeader, setCopiedCronHeader] = useState(false);
   const [rotatingCron, setRotatingCron] = useState(false);
   const [runningCronNow, setRunningCronNow] = useState(false);
   const scenariosSectionRef = useRef<HTMLDivElement | null>(null);
@@ -1341,116 +1336,6 @@ export function SimulatorView({
     }, 250);
   };
 
-  const persistedStakeScalePct = Math.max(
-    0,
-    Math.min(300, Math.round(engineConfig?.stakeScalePct ?? 100)),
-  );
-
-  useEffect(() => {
-    setStakeScaleDraft(persistedStakeScalePct);
-  }, [persistedStakeScalePct]);
-
-  useEffect(() => {
-    return () => {
-      if (stakeScaleTimerRef.current !== null) {
-        window.clearTimeout(stakeScaleTimerRef.current);
-      }
-    };
-  }, []);
-
-  const persistStakeScalePct = useCallback(
-    async (nextPct: number) => {
-      if (!engineConfig) return;
-      const clamped = Math.max(0, Math.min(300, Math.round(nextPct)));
-      setSavingStakeScale(true);
-      try {
-        const res = await saveEngineConfig({
-          ...engineConfig,
-          stakeScalePct: clamped,
-        });
-        onEngineConfigUpdated?.(res.config, res.summary ?? null);
-        await loadAll();
-      } catch (err) {
-        setRecFeedback({
-          type: 'err',
-          text: err instanceof Error ? err.message : 'Impossible d’enregistrer l’ajustement des mises.',
-        });
-      } finally {
-        setSavingStakeScale(false);
-      }
-    },
-    [engineConfig, loadAll, onEngineConfigUpdated],
-  );
-
-  const handleStakeScaleChange = (nextPct: number, immediate = false) => {
-    const clamped = Math.max(0, Math.min(300, Math.round(nextPct)));
-    setStakeScaleDraft(clamped);
-    if (stakeScaleTimerRef.current !== null) {
-      window.clearTimeout(stakeScaleTimerRef.current);
-      stakeScaleTimerRef.current = null;
-    }
-    if (immediate) {
-      void persistStakeScalePct(clamped);
-    } else {
-      stakeScaleTimerRef.current = window.setTimeout(() => {
-        stakeScaleTimerRef.current = null;
-        void persistStakeScalePct(clamped);
-      }, 250);
-    }
-  };
-
-  const highHitFormatsEnabled = engineConfig?.prioritizeHighHitFormats !== false;
-
-  const handleToggleHighHitFormats = useCallback(async () => {
-    if (!engineConfig || savingHighHitToggle) return;
-    const nextEnabled = !(engineConfig.prioritizeHighHitFormats !== false);
-    setSavingHighHitToggle(true);
-    try {
-      const res = await saveEngineConfig({
-        ...engineConfig,
-        prioritizeHighHitFormats: nextEnabled,
-      });
-      onEngineConfigUpdated?.(res.config, res.summary ?? null);
-      await loadAll();
-    } catch (err) {
-      setRecFeedback({
-        type: 'err',
-        text:
-          err instanceof Error
-            ? err.message
-            : 'Impossible de modifier la priorité aux formats à fort taux.',
-      });
-    } finally {
-      setSavingHighHitToggle(false);
-    }
-  }, [engineConfig, loadAll, onEngineConfigUpdated, savingHighHitToggle]);
-
-  const antiDriftFilterEnabled = engineConfig?.antiLateDriftFilter === true;
-
-  const handleToggleAntiDriftFilter = useCallback(async () => {
-    if (!engineConfig || savingAntiDriftToggle) return;
-    const nextEnabled = !(engineConfig.antiLateDriftFilter === true);
-    setSavingAntiDriftToggle(true);
-    try {
-      const res = await saveEngineConfig({
-        ...engineConfig,
-        antiLateDriftFilter: nextEnabled,
-      });
-      onEngineConfigUpdated?.(res.config, res.summary ?? null);
-      await loadAll();
-    } catch (err) {
-      setRecFeedback({
-        type: 'err',
-        text:
-          err instanceof Error
-            ? err.message
-            : 'Impossible de modifier le filtre anti-dérive tardive.',
-      });
-    } finally {
-      setSavingAntiDriftToggle(false);
-    }
-  }, [engineConfig, loadAll, onEngineConfigUpdated, savingAntiDriftToggle]);
-
   const notifyNtfyEnabled =
     engineConfig?.notifyNtfyEnabled ?? simData?.autoBetting?.notifyNtfyEnabled ?? false;
   const persistedNtfyTopic =
@@ -1770,6 +1655,23 @@ export function SimulatorView({
     const p = simData?.autoBetting?.cronPathWithSecret;
     if (!p || typeof window === 'undefined') return '';
     return `${window.location.origin}${p}`;
+  }, [simData?.autoBetting?.cronPathWithSecret]);
+
+  const cronBaseUrl = useMemo(() => {
+    if (typeof window === 'undefined') return '';
+    return `${window.location.origin}/api/cron/tick`;
+  }, []);
+
+  const cronSecretValue = useMemo(() => {
+    const p = simData?.autoBetting?.cronPathWithSecret;
+    if (!p) return '';
+    const idx = p.indexOf('secret=');
+    if (idx === -1) return '';
+    try {
+      return decodeURIComponent(p.slice(idx + 'secret='.length));
+    } catch {
+      return p.slice(idx + 'secret='.length);
+    }
   }, [simData?.autoBetting?.cronPathWithSecret]);
 
   const externalCronAlive = useMemo(() => {
@@ -2353,131 +2255,6 @@ export function SimulatorView({
             </div>
           )}
         </div>
-
-        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-              Priorité formats haut taux (courses ouvertes) :
-            </span>
-            <button
-              type="button"
-              disabled={!engineConfig || savingHighHitToggle}
-              onClick={() => void handleToggleHighHitFormats()}
-              aria-pressed={highHitFormatsEnabled}
-              className={`px-3 py-1 text-xs font-semibold rounded border cursor-pointer transition-colors disabled:opacity-50 ${
-                highHitFormatsEnabled
-                  ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700'
-                  : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-              }`}
-            >
-              {savingHighHitToggle
-                ? 'Mise à jour...'
-                : highHitFormatsEnabled
-                  ? 'Activé (Placé / Couplé Placé / 2sur4)'
-                  : 'Désactivé (Mode standard)'}
-            </button>
-          </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            {highHitFormatsEnabled
-              ? 'Favorise les tickets à fort taux de réussite et resserre le Gagnant quand la course est ouverte.'
-              : 'Désactivé : aucune priorité automatique appliquée entre formats sur courses ouvertes.'}
-          </span>
-        </div>
-
-        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-              Filtre anti-dérive tardive :
-            </span>
-            <button
-              type="button"
-              disabled={!engineConfig || savingAntiDriftToggle}
-              onClick={() => void handleToggleAntiDriftFilter()}
-              aria-pressed={antiDriftFilterEnabled}
-              className={`px-3 py-1 text-xs font-semibold rounded border cursor-pointer transition-colors disabled:opacity-50 ${
-                antiDriftFilterEnabled
-                  ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700'
-                  : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-              }`}
-            >
-              {savingAntiDriftToggle
-                ? 'Mise à jour...'
-                : antiDriftFilterEnabled
-                  ? 'Activé (Écarte les dérives T-30→Direct)'
-                  : 'Désactivé (Sans filtre)'}
-            </button>
-          </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            {antiDriftFilterEnabled
-              ? 'Écarte les chevaux dont la cote grimpe nettement avant le départ pour éviter les faux signaux de valeur.'
-              : 'Désactivé : aucune exclusion sur les chevaux subissant une dérive tardive de cote.'}
-          </span>
-        </div>
-
-        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
-            <label
-              htmlFor="sim-stake-scale-slider"
-              className="text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
-            >
-              Ajustement des mises jouées :
-            </label>
-            <div className="flex items-center gap-2.5 flex-1 max-w-md min-w-[220px]">
-              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">0 %</span>
-              <input
-                id="sim-stake-scale-slider"
-                type="range"
-                min={0}
-                max={300}
-                step={5}
-                disabled={!engineConfig}
-                value={stakeScaleDraft}
-                onChange={(e) => handleStakeScaleChange(Number(e.target.value), false)}
-                className="w-full accent-emerald-700 cursor-pointer disabled:opacity-50"
-              />
-              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 shrink-0">300 %</span>
-              <span
-                className={`font-mono-num text-xs font-bold whitespace-nowrap shrink-0 min-w-[82px] text-right ${
-                  stakeScaleDraft === 0
-                    ? 'text-rose-700 dark:text-rose-400'
-                    : stakeScaleDraft > 100
-                      ? 'text-amber-700 dark:text-amber-400'
-                      : 'text-emerald-700 dark:text-emerald-400'
-                }`}
-              >
-                {stakeScaleDraft} % (×{(stakeScaleDraft / 100).toFixed(2)})
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1 shrink-0">
-              {([50, 75, 100, 150, 200, 300] as const).map((pct) => (
-                <button
-                  key={pct}
-                  type="button"
-                  disabled={!engineConfig || savingStakeScale}
-                  onClick={() => handleStakeScaleChange(pct, true)}
-                  className={`px-2 py-0.5 text-[11px] font-mono-num font-medium rounded border cursor-pointer transition-colors disabled:opacity-50 ${
-                    stakeScaleDraft === pct
-                      ? 'bg-emerald-700 text-white border-emerald-700'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {pct}%
-                </button>
-              ))}
-            </div>
-          </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
-            {savingStakeScale
-              ? 'Enregistrement...'
-              : stakeScaleDraft === 0
-                ? '0 % : aucune mise engagée'
-                : stakeScaleDraft < 100
-                  ? `Réduit les mises de ${100 - stakeScaleDraft} %`
-                  : stakeScaleDraft > 100
-                    ? `Augmente les mises de +${stakeScaleDraft - 100} %`
-                    : 'Mises Kelly standards (100 %)'}
-          </span>
-        </div>
       </div>
 
       {/* 4 Wallet KPI Cards */}
@@ -2784,10 +2561,21 @@ export function SimulatorView({
           )}
 
           {cronPanelOpen && (
-            <div className="px-6 py-3.5 border-t border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/90 space-y-2.5">
+            <div className="px-6 py-3.5 border-t border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/90 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-semibold text-slate-900 dark:text-slate-100">
-                  Exécution automatique 24h/24 même ordinateur éteint (réveil serveur Cloud)
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    Exécution automatique 24h/24 même ordinateur éteint (réveil serveur Cloud)
+                  </div>
+                  {simData.autoBetting?.cronManagedByEnv ? (
+                    <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      Clé fixe active (CRON_SECRET) · URL stable après republication
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                      Clé temporaire · change à chaque republication
+                    </span>
+                  )}
                 </div>
                 <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
                   {simData.autoBetting?.lastExternalCronAt
@@ -2798,6 +2586,15 @@ export function SimulatorView({
                     : ''}
                 </span>
               </div>
+
+              {!simData.autoBetting?.cronManagedByEnv && (
+                <div className="px-3 py-2 rounded-md border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                  <strong>Pour garder définitivement la même adresse après chaque republication :</strong> ouvrez{' '}
+                  <strong>Settings → Secrets</strong> dans AI Studio, ajoutez la variable{' '}
+                  <code className="font-mono-num font-semibold">CRON_SECRET</code> (une clé aléatoire d’au moins 16 caractères), puis republiez sur le même service. La clé ne changera plus jamais.
+                </div>
+              )}
+
               <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                 Sans visiteur ou lorsque votre ordinateur est éteint, le serveur Cloud se met en veille et interrompt ses vérifications internes. Pour enregistrer chaque pari dans votre fenêtre ({leadSecDraft} s avant départ) et recevoir Telegram 24h/24 :
               </p>
@@ -2806,55 +2603,99 @@ export function SimulatorView({
                   Publiez l’application (bouton <strong>Déployer / Publier</strong> d’AI Studio) puis ouvrez son URL publiée.
                 </li>
                 <li>
-                  Créez un compte gratuit sur <strong>cron-job.org</strong> (ou Cloud Scheduler) avec une tâche <strong>toutes les 1 minute</strong> pointant en <code className="font-mono-num">GET</code> sur votre URL privée ci-dessous :
+                  Configurez une tâche <strong>toutes les 1 minute</strong> (<code className="font-mono-num">GET</code>) sur <strong>cron-job.org</strong> ou Cloud Scheduler avec l’URL ci-dessous :
                 </li>
               </ol>
               {fullCronUrl && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    readOnly
-                    value={fullCronUrl}
-                    aria-label="URL de déclenchement automatique 24h/24"
-                    className="flex-1 min-w-[260px] px-3 py-1.5 text-[11px] font-mono-num bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(fullCronUrl).then(() => {
-                        setCopiedCronUrl(true);
-                        setTimeout(() => setCopiedCronUrl(false), 1800);
-                      });
-                    }}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer whitespace-nowrap"
-                  >
-                    <Copy className="w-3 h-3" />
-                    {copiedCronUrl ? 'URL copiée' : 'Copier l’URL'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={runningCronNow}
-                    onClick={() => void handleRunCronNow()}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${runningCronNow ? 'animate-spin' : ''}`} />
-                    {runningCronNow ? 'Exécution...' : 'Tester le cycle maintenant'}
-                  </button>
-                  {!simData.autoBetting?.cronManagedByEnv && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={fullCronUrl}
+                      aria-label="URL de déclenchement automatique 24h/24"
+                      className="flex-1 min-w-[260px] px-3 py-1.5 text-[11px] font-mono-num bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200"
+                    />
                     <button
                       type="button"
-                      disabled={rotatingCron}
-                      onClick={() => void handleRotateCronSecret()}
-                      className="px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(fullCronUrl).then(() => {
+                          setCopiedCronUrl(true);
+                          setTimeout(() => setCopiedCronUrl(false), 1800);
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer whitespace-nowrap"
                     >
-                      {rotatingCron ? 'Rotation...' : 'Régénérer la clé'}
+                      <Copy className="w-3 h-3" />
+                      {copiedCronUrl ? 'URL copiée' : 'Copier l’URL'}
                     </button>
+                    <button
+                      type="button"
+                      disabled={runningCronNow}
+                      onClick={() => void handleRunCronNow()}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${runningCronNow ? 'animate-spin' : ''}`} />
+                      {runningCronNow ? 'Exécution...' : 'Tester le cycle maintenant'}
+                    </button>
+                    {!simData.autoBetting?.cronManagedByEnv && (
+                      <button
+                        type="button"
+                        disabled={rotatingCron}
+                        onClick={() => void handleRotateCronSecret()}
+                        className="px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer whitespace-nowrap"
+                      >
+                        {rotatingCron ? 'Rotation...' : 'Régénérer la clé'}
+                      </button>
+                    )}
+                  </div>
+
+                  {cronBaseUrl && cronSecretValue && (
+                    <div className="p-2.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-1.5">
+                      <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                        Mode recommandé (secret hors URL, via en-tête HTTP dans cron-job.org → onglet <em>Advanced / Headers</em>) :
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <code className="px-2 py-1 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono-num text-slate-700 dark:text-slate-300">
+                          GET {cronBaseUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(cronBaseUrl).then(() => {
+                              setCopiedCronBaseUrl(true);
+                              setTimeout(() => setCopiedCronBaseUrl(false), 1800);
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          {copiedCronBaseUrl ? 'URL sans secret copiée' : 'Copier l’URL sans secret'}
+                        </button>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          + En-tête <code className="font-mono-num text-slate-700 dark:text-slate-200">x-cron-secret</code>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(cronSecretValue).then(() => {
+                              setCopiedCronHeader(true);
+                              setTimeout(() => setCopiedCronHeader(false), 1800);
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          {copiedCronHeader ? 'Clé copiée' : 'Copier la clé'}
+                        </button>
+                      </div>
+                    </div>
                   )}
                 </div>
               )}
               {isInIframe && (
                 <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                  Note : vous êtes dans l’aperçu AI Studio ; pour un fonctionnement 24h/24 ordinateur éteint, configurez cron-job.org avec l’URL de votre application publiée suivie du même chemin <code className="font-mono-num">/api/cron/tick?secret=...</code>.
+                  Note : vous êtes dans l’aperçu AI Studio ; pour un fonctionnement 24h/24 ordinateur éteint, configurez cron-job.org avec l’URL de votre application publiée suivie du même chemin <code className="font-mono-num">/api/cron/tick</code>.
                 </p>
               )}
             </div>

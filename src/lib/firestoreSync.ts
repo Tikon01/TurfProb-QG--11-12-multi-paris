@@ -338,8 +338,47 @@ export async function loadCloudWorkspace(user: User): Promise<LoadedCloudWorkspa
         ...(typeof raw.prioritizeHighHitFormats === 'boolean'
           ? { prioritizeHighHitFormats: raw.prioritizeHighHitFormats }
           : {}),
+        ...(typeof raw.focusTopModelHighHit === 'boolean'
+          ? { focusTopModelHighHit: raw.focusTopModelHighHit }
+          : {}),
         ...(typeof raw.antiLateDriftFilter === 'boolean'
           ? { antiLateDriftFilter: raw.antiLateDriftFilter }
+          : {}),
+        ...(typeof raw.targetRacesPerDay === 'number' && Number.isFinite(raw.targetRacesPerDay)
+          ? { targetRacesPerDay: Math.max(0, Math.min(30, Math.round(raw.targetRacesPerDay))) }
+          : {}),
+        ...(typeof raw.excludeForeignRaces === 'boolean'
+          ? { excludeForeignRaces: raw.excludeForeignRaces }
+          : {}),
+        ...(typeof raw.includeOfflinePmu === 'boolean'
+          ? { includeOfflinePmu: raw.includeOfflinePmu }
+          : {}),
+        ...(typeof raw.enableEnsembleModel === 'boolean'
+          ? { enableEnsembleModel: raw.enableEnsembleModel }
+          : {}),
+        ...(typeof raw.ensembleWeight === 'number' && Number.isFinite(raw.ensembleWeight)
+          ? { ensembleWeight: Number(Math.max(0, Math.min(0.5, raw.ensembleWeight)).toFixed(2)) }
+          : {}),
+        ...(typeof raw.enablePariMutuelPoolModel === 'boolean'
+          ? { enablePariMutuelPoolModel: raw.enablePariMutuelPoolModel }
+          : {}),
+        ...(typeof raw.enablePortfolioKelly === 'boolean'
+          ? { enablePortfolioKelly: raw.enablePortfolioKelly }
+          : {}),
+        ...(typeof raw.maxRaceExposurePct === 'number' && Number.isFinite(raw.maxRaceExposurePct)
+          ? { maxRaceExposurePct: Number(Math.max(0.02, Math.min(0.15, raw.maxRaceExposurePct)).toFixed(3)) }
+          : {}),
+        ...(typeof raw.enableRegimeFilter === 'boolean'
+          ? { enableRegimeFilter: raw.enableRegimeFilter }
+          : {}),
+        ...(typeof raw.enableClvCalibration === 'boolean'
+          ? { enableClvCalibration: raw.enableClvCalibration }
+          : {}),
+        ...(typeof raw.excludeUnpredictableRaces === 'boolean'
+          ? { excludeUnpredictableRaces: raw.excludeUnpredictableRaces }
+          : {}),
+        ...(typeof raw.dynamicBankrollCompounding === 'boolean'
+          ? { dynamicBankrollCompounding: raw.dynamicBankrollCompounding }
           : {}),
       };
     }

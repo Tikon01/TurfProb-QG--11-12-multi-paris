@@ -105,7 +105,20 @@ export interface SanitizedEngineSettingsPayload {
   notifyNtfyEnabled?: boolean;
   notifyNtfyTopic?: string;
   prioritizeHighHitFormats?: boolean;
+  focusTopModelHighHit?: boolean;
   antiLateDriftFilter?: boolean;
+  targetRacesPerDay?: number;
+  excludeForeignRaces?: boolean;
+  includeOfflinePmu?: boolean;
+  enableEnsembleModel?: boolean;
+  ensembleWeight?: number;
+  enablePariMutuelPoolModel?: boolean;
+  enablePortfolioKelly?: boolean;
+  maxRaceExposurePct?: number;
+  enableRegimeFilter?: boolean;
+  enableClvCalibration?: boolean;
+  excludeUnpredictableRaces?: boolean;
+  dynamicBankrollCompounding?: boolean;
   configSavedAt: string;
   userCustomized: boolean;
 }
@@ -193,8 +206,47 @@ export function sanitizeEngineSettingsForFirestore(
   if (typeof cfg.prioritizeHighHitFormats === 'boolean') {
     out.prioritizeHighHitFormats = cfg.prioritizeHighHitFormats;
   }
+  if (typeof cfg.focusTopModelHighHit === 'boolean') {
+    out.focusTopModelHighHit = cfg.focusTopModelHighHit;
+  }
   if (typeof cfg.antiLateDriftFilter === 'boolean') {
     out.antiLateDriftFilter = cfg.antiLateDriftFilter;
+  }
+  if (typeof cfg.targetRacesPerDay === 'number' && Number.isFinite(cfg.targetRacesPerDay)) {
+    out.targetRacesPerDay = Math.round(clampNum(cfg.targetRacesPerDay, 0, 30, 0));
+  }
+  if (typeof cfg.excludeForeignRaces === 'boolean') {
+    out.excludeForeignRaces = cfg.excludeForeignRaces;
+  }
+  if (typeof cfg.includeOfflinePmu === 'boolean') {
+    out.includeOfflinePmu = cfg.includeOfflinePmu;
+  }
+  if (typeof cfg.enableEnsembleModel === 'boolean') {
+    out.enableEnsembleModel = cfg.enableEnsembleModel;
+  }
+  if (typeof cfg.ensembleWeight === 'number' && Number.isFinite(cfg.ensembleWeight)) {
+    out.ensembleWeight = Number(clampNum(cfg.ensembleWeight, 0, 0.5, 0.22).toFixed(2));
+  }
+  if (typeof cfg.enablePariMutuelPoolModel === 'boolean') {
+    out.enablePariMutuelPoolModel = cfg.enablePariMutuelPoolModel;
+  }
+  if (typeof cfg.enablePortfolioKelly === 'boolean') {
+    out.enablePortfolioKelly = cfg.enablePortfolioKelly;
+  }
+  if (typeof cfg.maxRaceExposurePct === 'number' && Number.isFinite(cfg.maxRaceExposurePct)) {
+    out.maxRaceExposurePct = Number(clampNum(cfg.maxRaceExposurePct, 0.02, 0.15, 0.07).toFixed(3));
+  }
+  if (typeof cfg.enableRegimeFilter === 'boolean') {
+    out.enableRegimeFilter = cfg.enableRegimeFilter;
+  }
+  if (typeof cfg.enableClvCalibration === 'boolean') {
+    out.enableClvCalibration = cfg.enableClvCalibration;
+  }
+  if (typeof cfg.excludeUnpredictableRaces === 'boolean') {
+    out.excludeUnpredictableRaces = cfg.excludeUnpredictableRaces;
+  }
+  if (typeof cfg.dynamicBankrollCompounding === 'boolean') {
+    out.dynamicBankrollCompounding = cfg.dynamicBankrollCompounding;
   }
 
   return out;

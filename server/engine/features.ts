@@ -34,13 +34,16 @@ export const FEATURE_NAMES = [
   'recent30dStableForm',
   'trackPostBiasEdge',
   'engagementCeilingEdge',
+  'placeWinFlowAnomaly',
+  'eloFieldStrengthEdge',
+  'tacticalPaceEdge',
 ] as const;
 
 export const NUM_FEATURES = FEATURE_NAMES.length;
 
 // Pure fundamental feature indices (ZERO market odds / ZERO drift / ZERO cross-pool arbitrage) for Stage-1 Benter sub-model
 export const FUNDAMENTAL_FEATURE_INDICES: readonly number[] = [
-  5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+  5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 33, 34,
 ];
 
 export interface FeatureState {
@@ -53,12 +56,19 @@ export interface FeatureState {
   trackDistStats: Map<string, { count: number; sumSpeedProxy: number; sumSqSpeedProxy: number }>;
   horseChronoEma: Map<string, { emaZ: number; starts: number }>;
   trackChronoStats: Map<string, { count: number; sumRedKm: number; sumSqRedKm: number }>;
+  dayTrackVariant: Map<string, { count: number; sumDelta: number }>;
   horseCordeStats: Map<string, { starts: number; wins: number; places: number }>;
   horseGoingStats: Map<string, { starts: number; wins: number; places: number }>;
   trainerGoingCordeStats: Map<string, { starts: number; wins: number; places: number }>;
   trainerRecent30d: Map<string, { wStarts: number; wWins: number; wPlaces: number; lastDate: string }>;
   jockeyRecent30d: Map<string, { wStarts: number; wWins: number; wPlaces: number; lastDate: string }>;
   trackPostStats: Map<string, { starts: number; wins: number; places: number }>;
+  // Pro Quant Trackers (strictly chronological): Dynamic Horse Elo + Opponent Strength + Hippodrome Variance
+  horseElo: Map<string, { rating: number; starts: number; lastFieldElo: number }>;
+  hippodromeVarianceStats: Map<
+    string,
+    { races: number; surpriseBrierSum: number; favTop3Hits: number; longshotWins: number }
+  >;
 }
 
 export function createFeatureState(): FeatureState {
@@ -71,12 +81,15 @@ export function createFeatureState(): FeatureState {
     trackDistStats: new Map(),
     horseChronoEma: new Map(),
     trackChronoStats: new Map(),
+    dayTrackVariant: new Map(),
     horseCordeStats: new Map(),
     horseGoingStats: new Map(),
     trainerGoingCordeStats: new Map(),
     trainerRecent30d: new Map(),
     jockeyRecent30d: new Map(),
     trackPostStats: new Map(),
+    horseElo: new Map(),
+    hippodromeVarianceStats: new Map(),
   };
 }
 
@@ -314,6 +327,53 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
     return { wStarts: rec.wStarts * f, wWins: rec.wWins * f, wPlaces: rec.wPlaces * f };
   };
 
+  // Precompute field-level Elo & record speed figures & tactical pace shape (strictly pre-start)
+  const kPlacesField = n <= 7 ? 2 : 3;
+  const runnerElos = race.runners.map((ru) => {
+    const rec = state.horseElo.get(ru.horseName);
+    return rec ? rec.rating : 1500;
+  });
+  const fieldMeanElo = runnerElos.reduce((s, v) => s + v, 0) / Math.max(1, n);
+
+  const validRecords = race.runners
+    .map((ru) => ru.recordRedKm)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 60 && v < 115);
+  const meanRecordRedKm =
+    validRecords.length >= 2
+      ? validRecords.reduce((s, v) => s + v, 0) / validRecords.length
+      : null;
+
+  // Tactical pace propensity (front-runner / stalker vs closer) & Trot first-echelon density
+  const isTrotRace = race.discipline === 'ATTELE' || race.discipline === 'MONTE';
+  const firstEchelonCount = isTrotRace
+    ? race.runners.filter((ru) => Math.max(0, ru.handicapDistance - race.distance) <= 5).length
+    : n;
+  const pacePropensities = race.runners.map((ru, idx) => {
+    const recul = isTrotRace ? Math.max(0, ru.handicapDistance - race.distance) : 0;
+    const winRatio = (ru.winsCount + 0.4) / (Math.max(1, ru.racesCount) + 5);
+    const form = musiqueParsed[idx].formScore;
+    const dai = musiqueParsed[idx].daiRisk;
+    if (isTrotRace) {
+      const autoFrontBonus = race.distance <= 2150 && ru.stallOrPost <= 8 ? 0.35 : race.distance <= 2150 ? -0.35 : 0;
+      const reculShift = recul >= 25 ? -0.65 : 0.2;
+      const shoeSpeed = ru.shoeing === 'D4' ? 0.2 : 0;
+      return clamp(reculShift + autoFrontBonus + shoeSpeed + (winRatio - 0.1) * 1.6 + (form - 0.3) * 0.45 - dai * 0.6, -1.2, 1.4);
+    }
+    const innerStallBonus =
+      race.distance <= 1800
+        ? (0.5 - ru.stallOrPost / Math.max(2, n)) * 0.65
+        : (0.5 - ru.stallOrPost / Math.max(2, n)) * 0.25;
+    return clamp(innerStallBonus + (winRatio - 0.1) * 1.9 + (form - 0.3) * 0.55, -1.2, 1.4);
+  });
+  const frontRunnersCount = pacePropensities.filter((p) => p >= 0.42).length;
+
+  // Quick Stern/Henery Win-implied place probabilities for Place-to-Win pool flow anomaly
+  const quickPlaceProbs = marketWinProbs.map((p) =>
+    clamp(1 - Math.pow(Math.max(0.02, 1 - p), kPlacesField * 0.86), 0.02, 0.96),
+  );
+  const quickPlaceSum = quickPlaceProbs.reduce((s, v) => s + v, 0) || 1;
+  const impliedPlaceFromWin = quickPlaceProbs.map((v) => clamp((v / quickPlaceSum) * kPlacesField, 0.02, 0.96));
+
   const featureVectors: number[][] = [];
   const signals: RunnerSignals[] = [];
 
@@ -499,13 +559,26 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
       else daysSinceLastRaceEdge = -0.55;
     }
 
-    // Feature 25: Historical PMU real reduction km (trot) OR weight/allowance/valeur advantage (galop)
+    // Feature 25: Historical PMU real reduction km (trot, track-variant adjusted + recordAbsolu fallback) OR weight/allowance/valeur advantage (galop)
     let realChronoWeightEdge = 0;
     if (race.discipline === 'ATTELE' || race.discipline === 'MONTE') {
       const hChrono = state.horseChronoEma.get(r.horseName);
       if (hChrono && hChrono.starts > 0) {
         const shrink = hChrono.starts / (hChrono.starts + 2.0);
         realChronoWeightEdge = clamp(hChrono.emaZ * shrink, -1.6, 1.6);
+      }
+      if (
+        meanRecordRedKm !== null &&
+        typeof r.recordRedKm === 'number' &&
+        r.recordRedKm > 60 &&
+        r.recordRedKm < 115
+      ) {
+        // Lower sec/km = faster career record
+        const recZ = clamp((meanRecordRedKm - r.recordRedKm) / 1.4, -1.5, 1.5);
+        realChronoWeightEdge =
+          hChrono && hChrono.starts > 0
+            ? clamp(0.68 * realChronoWeightEdge + 0.32 * recZ, -1.6, 1.6)
+            : clamp(recZ * 0.55, -1.2, 1.2);
       }
     } else {
       let wEdge = 0;
@@ -585,6 +658,57 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
         : 0;
     const engagementCeilingEdge = clamp(earnRatio * 0.28 + nearCeilingBonus, -1.1, 1.2);
 
+    // Feature 32: Place-to-Win Pool Flow Anomaly (PMU syndicate smart-money tell: sharp money loading Simple Placé vs Win)
+    let placeWinFlowAnomaly = 0;
+    if (
+      (typeof r.livePlacePoolShare === 'number' && r.livePlacePoolShare > 0.005) ||
+      (typeof r.livePlaceOdds === 'number' && r.livePlaceOdds > 1.05)
+    ) {
+      const poolPlaceProb =
+        typeof r.livePlacePoolShare === 'number' && r.livePlacePoolShare > 0.005
+          ? clamp(r.livePlacePoolShare * kPlacesField, 0.02, 0.96)
+          : clamp(0.845 / Math.max(1.08, r.livePlaceOdds!), 0.02, 0.96);
+      const refPlaceProb = impliedPlaceFromWin[i];
+      placeWinFlowAnomaly = clamp(Math.log(poolPlaceProb / refPlaceProb) * 1.35, -1.2, 1.45);
+    }
+
+    // Feature 33: Dynamic Chronological Horse Elo + Strength-of-Schedule Opponent Elo vs Field
+    const hEloRec = state.horseElo.get(r.horseName);
+    const horseElo = hEloRec ? hEloRec.rating : 1500;
+    const eloShrink = hEloRec ? hEloRec.starts / (hEloRec.starts + 2.5) : 0;
+    const oppStrengthDrop = hEloRec && hEloRec.starts >= 1 ? (hEloRec.lastFieldElo - fieldMeanElo) / 210 : 0;
+    const eloFieldStrengthEdge = clamp(
+      ((horseElo - fieldMeanElo) / 155) * eloShrink + oppStrengthDrop * 0.42,
+      -1.5,
+      1.7,
+    );
+
+    // Feature 34: Tactical Pace / Running-Style Shape & Dynamic Recul/Autostart Traffic Density
+    const myPace = pacePropensities[i];
+    let tacticalPaceEdge = 0;
+    if (frontRunnersCount === 1 && myPace >= 0.42) {
+      // Lone speed advantage
+      tacticalPaceEdge += 0.48;
+    } else if (frontRunnersCount >= 4) {
+      // Pace meltdown: penalize front-runners, reward strong low-DAI closers
+      if (myPace >= 0.42) {
+        tacticalPaceEdge -= 0.28;
+      } else if (musiqueParsed[i].formScore >= 0.30 && musiqueParsed[i].daiRisk <= 0.22) {
+        tacticalPaceEdge += 0.30 + Math.max(0, podiumSecondThirdRatio) * 0.22;
+      }
+    }
+    if (isTrotRace) {
+      const recul = Math.max(0, r.handicapDistance - race.distance);
+      if (recul >= 25 && firstEchelonCount >= 8) {
+        // Dynamic traffic penalty when chasing through a dense first echelon
+        tacticalPaceEdge -= clamp((firstEchelonCount - 7) * 0.065 * (recul / 25), 0, 0.55);
+      } else if (race.distance <= 2150 && r.stallOrPost >= 9 && n >= 12) {
+        // Autostart second-row traffic penalty
+        tacticalPaceEdge -= 0.22;
+      }
+    }
+    tacticalPaceEdge = clamp(tacticalPaceEdge, -1.1, 1.1);
+
     // Composite 0-100 multi-signal consensus quality score (strictly pre-start)
     let rawConsensus = 50;
     rawConsensus += clamp(musiqueParsed[i].formScore - raceFormMean, -0.4, 0.4) * 24;
@@ -597,6 +721,7 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
     rawConsensus += internetDivergence * 10 + trainerIntent * 9 + recentYearShare * 4 + horseResidualEdge * 7;
     rawConsensus += daysSinceLastRaceEdge * 4 + realChronoWeightEdge * 5 + cordeGoingAffinity * 6;
     rawConsensus += classDropEdge * 4 + recent30dStableForm * 6 + trackPostBiasEdge * 4 + engagementCeilingEdge * 4;
+    rawConsensus += placeWinFlowAnomaly * 7 + eloFieldStrengthEdge * 6 + tacticalPaceEdge * 5;
     const signalConsensus = Math.round(clamp(rawConsensus, 5, 99));
 
     const vec = [
@@ -632,6 +757,9 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
       recent30dStableForm,
       trackPostBiasEdge,
       engagementCeilingEdge,
+      placeWinFlowAnomaly,
+      eloFieldStrengthEdge,
+      tacticalPaceEdge,
     ];
 
     featureVectors.push(vec);
@@ -664,6 +792,13 @@ export function extractRaceFeatures(race: RawRace, state: FeatureState): RaceFea
         : {}),
       ...(r.livePlaceOdds && r.livePlaceOdds > 1.01
         ? { livePlaceOdds: Number(r.livePlaceOdds.toFixed(2)) }
+        : {}),
+      ...(Math.abs(placeWinFlowAnomaly) > 0.02
+        ? { placeWinFlowAnomaly: Number(placeWinFlowAnomaly.toFixed(3)) }
+        : {}),
+      ...(hEloRec && hEloRec.starts > 0 ? { eloRating: Math.round(horseElo) } : {}),
+      ...(Math.abs(tacticalPaceEdge) > 0.02
+        ? { tacticalPaceEdge: Number(tacticalPaceEdge.toFixed(3)) }
         : {}),
     });
   }
@@ -747,8 +882,13 @@ export function updateFeatureStateAfterRace(
         tc.sumRedKm += r.reductionKm;
         tc.sumSqRedKm += r.reductionKm * r.reductionKm;
         if (tcMean !== null && tcStd !== null) {
+          // Daily track-variant adjustment (captures faster/slower piste conditions on raceDate)
+          const dayTrackKey = `${race.raceDate}|${race.hippodrome}|${race.discipline}`;
+          const dtv = state.dayTrackVariant.get(dayTrackKey);
+          const variantOffset = dtv && dtv.count >= 4 ? clamp(dtv.sumDelta / dtv.count, -2.5, 2.5) : 0;
+          const adjustedRedKm = r.reductionKm - variantOffset * 0.6;
           // Lower sec/km = faster = positive speed z-score
-          const chronoZ = clamp((tcMean - r.reductionKm) / tcStd, -2.5, 2.5);
+          const chronoZ = clamp((tcMean - adjustedRedKm) / tcStd, -2.5, 2.5);
           const prevCh = state.horseChronoEma.get(r.horseName);
           if (!prevCh) {
             state.horseChronoEma.set(r.horseName, { emaZ: chronoZ, starts: 1 });
@@ -756,6 +896,13 @@ export function updateFeatureStateAfterRace(
             prevCh.emaZ = 0.65 * prevCh.emaZ + 0.35 * chronoZ;
             prevCh.starts += 1;
           }
+          let curDtv = state.dayTrackVariant.get(dayTrackKey);
+          if (!curDtv) {
+            curDtv = { count: 0, sumDelta: 0 };
+            state.dayTrackVariant.set(dayTrackKey, curDtv);
+          }
+          curDtv.count++;
+          curDtv.sumDelta += r.reductionKm - tcMean;
         }
       }
 
@@ -808,5 +955,69 @@ export function updateFeatureStateAfterRace(
       updateRecent30d(state.trainerRecent30d, r.trainer);
       updateRecent30d(state.jockeyRecent30d, r.jockeyDriver);
     }
+  }
+
+  // Strictly post-race updates for Dynamic Horse Elo + Hippodrome Variance Tracker
+  if (race.isFinished && race.officialOrder.length > 0 && race.runners.length >= 3) {
+    const nRun = race.runners.length;
+    const preElos = race.runners.map((ru) => state.horseElo.get(ru.horseName)?.rating ?? 1500);
+    const fieldMeanElo = preElos.reduce((s, v) => s + v, 0) / nRun;
+    const rankByNum = new Map<number, number>();
+    race.officialOrder.forEach((num, idx) => rankByNum.set(num, idx + 1));
+
+    for (let i = 0; i < nRun; i++) {
+      const ru = race.runners[i];
+      const cur = state.horseElo.get(ru.horseName) ?? { rating: 1500, starts: 0, lastFieldElo: fieldMeanElo };
+      const finishRank = rankByNum.get(ru.numPmu) ?? (ru.finishPosition && ru.finishPosition > 0 ? ru.finishPosition : nRun);
+      // Actual percentile score in [0, 1] with podium emphasis (1st=1.0, 2nd=0.80, 3rd=0.65, unplaced<=0.25)
+      const actualScore =
+        finishRank === 1
+          ? 1.0
+          : finishRank === 2
+            ? 0.80
+            : finishRank === 3
+              ? 0.65
+              : finishRank === 4
+                ? 0.45
+                : Math.max(0.05, 0.30 * (1 - (finishRank - 4) / Math.max(4, nRun)));
+      const expectedScore = 1 / (1 + Math.pow(10, (fieldMeanElo - cur.rating) / 380));
+      const kFactor = cur.starts < 4 ? 28 : 18;
+      const nextRating = clamp(cur.rating + kFactor * (actualScore - expectedScore), 1150, 1950);
+      state.horseElo.set(ru.horseName, {
+        rating: nextRating,
+        starts: cur.starts + 1,
+        lastFieldElo: fieldMeanElo,
+      });
+    }
+
+    // Update chronological Hippodrome Variance & Unpredictability stats
+    const hipKey = `${race.hippodrome}|${race.discipline}`;
+    let hv = state.hippodromeVarianceStats.get(hipKey);
+    if (!hv) {
+      hv = { races: 0, surpriseBrierSum: 0, favTop3Hits: 0, longshotWins: 0 };
+      state.hippodromeVarianceStats.set(hipKey, hv);
+    }
+    const winnerNum = race.officialOrder[0];
+    const top3Set = new Set(race.officialOrder.slice(0, placeCutoff));
+    let favIdx = 0;
+    let bestOdds = Infinity;
+    let winnerOdds = 5;
+    let raceSurpriseBrier = 0;
+    const invS = race.runners.reduce((s, ru) => s + 1 / Math.max(1.05, ru.currentOdds), 0) || 1;
+    for (let i = 0; i < nRun; i++) {
+      const ru = race.runners[i];
+      if (ru.currentOdds < bestOdds) {
+        bestOdds = ru.currentOdds;
+        favIdx = i;
+      }
+      if (ru.numPmu === winnerNum) winnerOdds = ru.currentOdds;
+      const pMkt = (1 / Math.max(1.05, ru.currentOdds)) / invS;
+      const yW = ru.numPmu === winnerNum ? 1 : 0;
+      raceSurpriseBrier += (pMkt - yW) ** 2;
+    }
+    hv.races += 1;
+    hv.surpriseBrierSum += raceSurpriseBrier / nRun;
+    if (top3Set.has(race.runners[favIdx].numPmu)) hv.favTop3Hits += 1;
+    if (winnerOdds >= 15) hv.longshotWins += 1;
   }
 }

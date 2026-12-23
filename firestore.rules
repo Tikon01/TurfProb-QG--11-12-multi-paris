@@ -64,7 +64,11 @@ service cloud.firestore {
           'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
           'autoValidatePreStart', 'autoValidateLeadSeconds',
           'maxDailyAutoStakeEur', 'autoLossLimitPct',
-          'notifyNtfyEnabled', 'notifyNtfyTopic', 'prioritizeHighHitFormats', 'antiLateDriftFilter',
+          'notifyNtfyEnabled', 'notifyNtfyTopic', 'prioritizeHighHitFormats', 'focusTopModelHighHit',
+          'antiLateDriftFilter', 'targetRacesPerDay', 'excludeForeignRaces', 'includeOfflinePmu',
+          'enableEnsembleModel', 'ensembleWeight', 'enablePariMutuelPoolModel',
+          'enablePortfolioKelly', 'maxRaceExposurePct', 'enableRegimeFilter', 'enableClvCalibration',
+          'excludeUnpredictableRaces', 'dynamicBankrollCompounding',
           'configSavedAt', 'userCustomized', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string
@@ -106,7 +110,20 @@ service cloud.firestore {
         && (!('notifyNtfyEnabled' in data) || data.notifyNtfyEnabled is bool)
         && (!('notifyNtfyTopic' in data) || (data.notifyNtfyTopic is string && data.notifyNtfyTopic.size() <= 64 && data.notifyNtfyTopic.matches('^$|^[a-zA-Z0-9_\\-]{6,64}$')))
         && (!('prioritizeHighHitFormats' in data) || data.prioritizeHighHitFormats is bool)
+        && (!('focusTopModelHighHit' in data) || data.focusTopModelHighHit is bool)
         && (!('antiLateDriftFilter' in data) || data.antiLateDriftFilter is bool)
+        && (!('targetRacesPerDay' in data) || (data.targetRacesPerDay is number && data.targetRacesPerDay >= 0 && data.targetRacesPerDay <= 30))
+        && (!('excludeForeignRaces' in data) || data.excludeForeignRaces is bool)
+        && (!('includeOfflinePmu' in data) || data.includeOfflinePmu is bool)
+        && (!('enableEnsembleModel' in data) || data.enableEnsembleModel is bool)
+        && (!('ensembleWeight' in data) || (data.ensembleWeight is number && data.ensembleWeight >= 0 && data.ensembleWeight <= 0.5))
+        && (!('enablePariMutuelPoolModel' in data) || data.enablePariMutuelPoolModel is bool)
+        && (!('enablePortfolioKelly' in data) || data.enablePortfolioKelly is bool)
+        && (!('maxRaceExposurePct' in data) || (data.maxRaceExposurePct is number && data.maxRaceExposurePct >= 0.02 && data.maxRaceExposurePct <= 0.15))
+        && (!('enableRegimeFilter' in data) || data.enableRegimeFilter is bool)
+        && (!('enableClvCalibration' in data) || data.enableClvCalibration is bool)
+        && (!('excludeUnpredictableRaces' in data) || data.excludeUnpredictableRaces is bool)
+        && (!('dynamicBankrollCompounding' in data) || data.dynamicBankrollCompounding is bool)
         && data.configSavedAt is string && data.configSavedAt.size() <= 40
         && data.userCustomized is bool
         && data.createdAt is timestamp
@@ -220,7 +237,11 @@ service cloud.firestore {
             'dailyBudgetPct', 'dailyStopLossPct', 'preferFlexi',
             'autoValidatePreStart', 'autoValidateLeadSeconds',
             'maxDailyAutoStakeEur', 'autoLossLimitPct',
-            'notifyNtfyEnabled', 'notifyNtfyTopic', 'prioritizeHighHitFormats', 'antiLateDriftFilter',
+            'notifyNtfyEnabled', 'notifyNtfyTopic', 'prioritizeHighHitFormats', 'focusTopModelHighHit',
+            'antiLateDriftFilter', 'targetRacesPerDay', 'excludeForeignRaces', 'includeOfflinePmu',
+            'enableEnsembleModel', 'ensembleWeight', 'enablePariMutuelPoolModel',
+            'enablePortfolioKelly', 'maxRaceExposurePct', 'enableRegimeFilter', 'enableClvCalibration',
+            'excludeUnpredictableRaces', 'dynamicBankrollCompounding',
             'configSavedAt', 'userCustomized', 'updatedAt'
           ]);
 

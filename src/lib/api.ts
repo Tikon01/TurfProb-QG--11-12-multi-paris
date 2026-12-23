@@ -3,6 +3,7 @@ import type {
   CustomDutchingResult,
   DailyProPlan,
   EngineConfig,
+  PreStartTruthSummaryResponse,
   RaceDetail,
   RaceMultiScenarioBundle,
   RaceProfileLabel,
@@ -11,6 +12,7 @@ import type {
   SimulationBet,
   SimulationEquityPoint,
   SimulationWallet,
+  StrategyComparisonResponse,
   TacticalRole,
   TrackRecordSummary,
   WalkForwardOptimizationResult,
@@ -431,6 +433,55 @@ export async function autoOptimizeEngine(
 
 export async function resetEngine(): Promise<TrackRecordSummary> {
   return handleJson(await apiFetch('/api/engine/reset', { method: 'POST' }));
+}
+
+export async function compareWalkForwardStrategies(
+  config?: EngineConfig,
+): Promise<StrategyComparisonResponse> {
+  return handleJson(
+    await apiFetch('/api/engine/compare-strategies', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config ? { config } : {}),
+    }),
+  );
+}
+
+export async function fetchPreStartTruthArchive(): Promise<PreStartTruthSummaryResponse> {
+  return handleJson(await apiFetch('/api/prestart-truth'));
+}
+
+export async function downloadPreStartTruthArchive(format: 'json' | 'csv' = 'json'): Promise<void> {
+  const res = await apiFetch(`/api/prestart-truth/export?format=${format}`);
+  if (!res.ok) {
+    throw new Error(`Erreur export archive pré-départ (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download =
+    format === 'csv'
+      ? 'prob-qg-prestart-truth-archive.csv'
+      : 'prob-qg-prestart-truth-archive.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function importPreStartTruthArchive(payload: unknown): Promise<{
+  ok: boolean;
+  importedCount: number;
+  summary: PreStartTruthSummaryResponse;
+}> {
+  return handleJson(
+    await apiFetch('/api/prestart-truth/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  );
 }
 
 export interface SimulationBetsResponse {

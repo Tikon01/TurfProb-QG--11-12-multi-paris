@@ -139,6 +139,7 @@ function parseParticipantExtras(
   isFinished: boolean,
 ): {
   reductionKm?: number;
+  recordRedKm?: number;
   handicapValeur?: number;
   handicapWeightKg?: number;
   weightAllowanceKg?: number;
@@ -158,9 +159,16 @@ function parseParticipantExtras(
   const rawRedKm = isFinished ? parseFinitePositive(p?.reductionKilometrique) : undefined;
   const reductionKm =
     rawRedKm !== undefined ? Number((rawRedKm / 1000).toFixed(2)) : prev?.reductionKm;
+  const rawRecord = parseFinitePositive(p?.recordAbsolu);
+  const parsedRecord = rawRecord !== undefined ? Number((rawRecord / 1000).toFixed(2)) : undefined;
+  const recordRedKm =
+    parsedRecord !== undefined && parsedRecord > 60 && parsedRecord < 115
+      ? parsedRecord
+      : prev?.recordRedKm;
 
   return {
     reductionKm,
+    recordRedKm,
     handicapValeur,
     handicapWeightKg,
     weightAllowanceKg,
