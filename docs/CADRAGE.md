@@ -81,4 +81,4 @@ L'application est un outil d'aide à la décision : **aucun gain n'est garanti**
 - Référence V3 sur 12 999 courses 2026 avec dividendes réels : **ROI +33,01 %, hit 29,16 %, Sharpe 3,61, 511 paris**.
 - Moteur TurfProb sur le **même dataset** : **ROI −13,81 %, 71 paris, hit 19,72 %** → perd de l'argent et peu de volume.
 - Cause : config quasi identique (2 seuils EV) mais code TurfProb avec lissage marché plus fort et nombreux filtres restrictifs ajoutés dans `exoticsKelly.ts`.
-- **Décision bloquante** : changer la base technique vers `Proba-QG---V3`, ou auditer/retirer les filtres restrictifs de TurfProb avant d'activer Telegram.
+- **Décision validée** : base technique = `Proba-QG---V3` (moteur + dataset 2026 complet avec gains officiels). Le développement de l'application continue sur `Tikon01/Proba-QG---V3` (PR #1) ; les alertes Telegram ne seront pas activées sur le moteur TurfProb.
