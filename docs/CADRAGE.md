@@ -76,3 +76,9 @@ L'application est un outil d'aide à la décision : **aucun gain n'est garanti**
 - Dataset de référence pour le backtest (phase 3) : `Tikon01/Proba-QG---V3`, `server/datasets/turfprob-courses-complet.json.gz` — **12 999 courses 2026 avec gains officiels** (`realPayouts` présent sur 12 999/12 999).
 - API PMU live : l'URL de base répond HTTP 420 (erreur sans route complète) ; la validation des routes de synchronisation live reste à effectuer.
 - Droits/licences des données : à confirmer par l'utilisateur (action hors sandbox).
+
+### Phase 3 — Backtest 2026 avec gains officiels (voir docs/PHASE3-BACKTEST.md)
+- Référence V3 sur 12 999 courses 2026 avec dividendes réels : **ROI +33,01 %, hit 29,16 %, Sharpe 3,61, 511 paris**.
+- Moteur TurfProb sur le **même dataset** : **ROI −13,81 %, 71 paris, hit 19,72 %** → perd de l'argent et peu de volume.
+- Cause : config quasi identique (2 seuils EV) mais code TurfProb avec lissage marché plus fort et nombreux filtres restrictifs ajoutés dans `exoticsKelly.ts`.
+- **Décision bloquante** : changer la base technique vers `Proba-QG---V3`, ou auditer/retirer les filtres restrictifs de TurfProb avant d'activer Telegram.
