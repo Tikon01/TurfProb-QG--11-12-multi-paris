@@ -63,3 +63,16 @@ L'application est un outil d'aide à la décision : **aucun gain n'est garanti**
 ## Validation de chaque étape
 
 À la fin de chaque phase : fichiers créés/modifiés, tests exécutés et résultats, limites connues, prochaine étape.
+
+## Journal des phases
+
+### Phase 1 — Socle (PR #1)
+- Branche `vibe/pronostics-telegram-eb84df`, baseline `npm run lint` OK.
+- CI ajoutée (`.github/workflows/ci.yml`) : typecheck sur push et pull request.
+
+### Phase 2 — Données (vérifications)
+- CSV local : 4 979 courses (2013 → 2026), dont **1 023 en 2026** ; 1 019 avec ordre officiel, cotes présentes sur 1 023.
+- Limite : ce CSV ne contient **pas** les gains officiels (`realPayouts` absent). Ses colonnes `legacy*` sont des simulations pré-calculées : **à ne jamais utiliser comme variables du moteur**.
+- Dataset de référence pour le backtest (phase 3) : `Tikon01/Proba-QG---V3`, `server/datasets/turfprob-courses-complet.json.gz` — **12 999 courses 2026 avec gains officiels** (`realPayouts` présent sur 12 999/12 999).
+- API PMU live : l'URL de base répond HTTP 420 (erreur sans route complète) ; la validation des routes de synchronisation live reste à effectuer.
+- Droits/licences des données : à confirmer par l'utilisateur (action hors sandbox).
